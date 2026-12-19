@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=HomeNetLens
+Comment=Diagnose Ethernet and Wi-Fi connections
+Comment[de]=LAN- und WLAN-Verbindungen prüfen
+Exec=HomeNetLens
+Icon=homenetlens
+Terminal=false
+Categories=Network;Utility;

@@ -1,0 +1,24 @@
+FROM ubuntu:24.04 AS build
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl file binutils python3 python3-venv python3-tk libpython3.12 \
+    squashfs-tools desktop-file-utils zsync xvfb xauth fonts-dejavu-core
+RUN python3 -m venv /opt/homenetlens-venv
+ENV PATH="/opt/homenetlens-venv/bin:${PATH}"
+WORKDIR /src
+COPY packaging/requirements-build.txt packaging/requirements-build.txt
+RUN python3 -m pip install --no-cache-dir -r packaging/requirements-build.txt
+RUN curl --fail --location --retry 2 -o /opt/appimagetool \
+    https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+    && curl --fail --location --retry 2 -o /opt/appimage-runtime \
+    https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 \
+    && chmod +x /opt/appimagetool
+ENV APPIMAGETOOL=/opt/appimagetool APPIMAGE_RUNTIME_FILE=/opt/appimage-runtime
+COPY homenetlens.py hn_windows.py test*.py ./
+COPY packaging/ packaging/
+RUN xvfb-run -a python3 -B -m unittest -q
+RUN bash packaging/build-linux.sh
+RUN APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a sh -c 'dist/HomeNetLens-*-linux-x86_64.AppImage --check-package /tmp/check.json' \
+    || { test ! -f /tmp/check.json || cat /tmp/check.json; exit 1; }
+RUN cat /tmp/check.json
+FROM scratch
+COPY --from=build /src/dist/ /

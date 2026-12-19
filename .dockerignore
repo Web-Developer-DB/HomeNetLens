@@ -1,0 +1,10 @@
+.git
+build
+dist
+__pycache__
+.venv
+.docker-tmp
+integrate.py
+wine-experiment/
+*.log
+tools
