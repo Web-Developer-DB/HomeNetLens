@@ -2,6 +2,10 @@
 
 HomeNetLens soll unter Windows 11 x64 beim Wechsel zwischen **Diagnose**, **Verlauf**, **Details** und **Einstellungen** zügig reagieren. In der portablen Vorschau ist beim Klicken sichtbar, wie sich die nächste Ansicht aufbaut. Das ist der erste Fall für die Optimierung. Die App bleibt als einzelne portable EXE nutzbar.
 
+## Technologieentscheidung
+
+HomeNetLens bleibt für die nächste Version bei **Python und Tkinter**. Für den aktuellen Funktionsumfang genügt der bestehende Stack. Zuerst wird die Reaktionszeit beim Menüwechsel gemessen und die Zeichenarbeit gezielt reduziert. Die Ausgabeziele sind weiterhin die portable EXE für Windows 11 x64 und die AppImage für Ubuntu 24.04 und 26.04 LTS.
+
 ## Was die Prüfung gezeigt hat
 
 | Bereich | Beobachtung | Einordnung |
