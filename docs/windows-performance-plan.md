@@ -1,0 +1,28 @@
+# Windows-Performanceplan für HomeNetLens
+
+HomeNetLens soll unter Windows 11 x64 beim Wechsel zwischen **Diagnose**, **Verlauf**, **Details** und **Einstellungen** zügig reagieren. In der portablen Vorschau ist beim Klicken sichtbar, wie sich die nächste Ansicht aufbaut. Das ist der erste Fall für die Optimierung. Die App bleibt als einzelne portable EXE nutzbar.
+
+## Was die Prüfung gezeigt hat
+
+| Bereich | Beobachtung | Einordnung |
+| --- | --- | --- |
+| Menüwechsel | `App.page_changed()` in `homenetlens.py` setzt bei jedem Wechsel den Stil aller Navigationsbuttons und plant `paint_map()` ein. Die Zeichenroutine ändert mehrere Widgets und Layouts, bevor sie prüft, ob die Diagnose sichtbar ist. Auf der sichtbaren Diagnose löscht und erstellt sie die Elemente beider Zeichenflächen auch dann neu, wenn ihre Hintergrundbilder bereits im Speicher liegen. | Dieser Codepfad erklärt zusätzliche Arbeit bei einem normalen Klick. Wie viel davon die sichtbare Verzögerung verursacht, muss auf Windows gemessen werden. |
+| Detailansichten | Größenänderungen lösen Anpassungen an den Messkarten aus. Die Diagramme für Latenz und Server werden bei Größenereignissen neu gezeichnet. | Prüfen, ob ein einziger Reiterwechsel mehrere Layout- oder Zeichendurchläufe auslöst. |
+| Ressourcenbedarf | Die Größe der EXE zeigt weder die CPU-Last noch den Arbeitsspeicherverbrauch der geöffneten App. Windows-Messwerte zu CPU, Arbeitsspeicher und Zeichendauer liegen noch nicht vor. | Ein kurzer Arbeitsstoß beim Zeichnen kann sich träge anfühlen. Ob CPU oder Speicher auch im Leerlauf auffällig sind, wird separat erfasst. |
+| EXE-Start | Die geprüfte Vorschau ist 27,2 MiB groß und enthält 977 zu entpackende Dateieinträge mit insgesamt rund 60 MiB. Rund 11,2 MiB davon sind identische zusätzliche DLL-Kopien. | PyInstaller entpackt bei jedem Start. Dieser Aufwand betrifft das Öffnen der EXE. [PyInstaller zum Ein-Datei-Modus](https://pyinstaller.org/en/stable/operating-mode.html#how-the-one-file-program-works) |
+| Netzwerkdiagnose | Ein simulierter LAN-Schnelltest mit IPv4 und IPv6 startete ab „Test starten“ 15 PowerShell-Prozesse. Mit vier erfolgreich simulierten Downloadservern waren es 23. Ein stummes Ping-Ziel kann mit 50 Anfragen bis zu rund 40 Sekunden aufhalten, weil jede Anfrage am selben Ziel nacheinander wartet. | Adapter- und Messwartezeit getrennt vom Menüwechsel messen. Ein gewöhnlicher Reiterwechsel startet diese Messungen nicht. |
+
+## Umsetzung in dieser Reihenfolge
+
+1. **Menüwechsel auf Windows messen.** Auf demselben Windows-11-PC vor und nach der Änderung dieselben Klickfolgen testen. Die Zeit vom Klick bis zur vollständig sichtbaren und bedienbaren Seite erfassen. Dazu die Dauer von `page_changed()`, `paint_map()` und den Diagrammfunktionen sowie die Anzahl der Layout- und Zeichendurchläufe pro Wechsel protokollieren. Ersten und wiederholten Wechsel getrennt betrachten. Im Leerlauf und während der Klickfolge CPU-Last und Arbeitsspeicher des App-Prozesses erfassen. Zeitprotokolle brauchen keine IP-Adressen, Netzwerknamen oder Messinhalte.
+2. **Überflüssige Layoutarbeit und Neuzeichnungen reduzieren.** Nur die Navigationsbuttons neu konfigurieren, deren Zustand sich ändert. Bei ausgeblendeter Diagnose die Arbeit am Netzplan vor den Layoutänderungen abbrechen und nötige Aktualisierungen für das nächste Öffnen vormerken. Vorhandene Canvas-Elemente beibehalten und Texte, Positionen oder Bilder gezielt aktualisieren, wenn sich der Inhalt oder die Größe ändert. Mehrere Größenereignisse zusammenfassen. Die Diagramme nur für sichtbare Reiter und bei geänderten Daten oder Abmessungen neu zeichnen.
+3. **Datenzugriffe vom Zeichnen trennen.** Adaptererkennung und Lesen der Berichte im Hintergrund ausführen. Die Tk-Oberfläche übernimmt fertige Ergebnisse und ergänzt den Verlauf nach einer Messung gezielt. Dialoge, Seitenwechsel und Laden eines Berichts bleiben auch bei einem größeren Verlauf bedienbar.
+4. **EXE-Start getrennt optimieren.** Die doppelten DLLs aus dem Paket entfernen und prüfen, welche Bildmodule für Logo und Netzplan gebraucht werden. Einen Ordner-Build aus demselben Quellstand als Vergleich für die Startmessung verwenden. Die portable Einzeldatei erneut bauen und prüfen, ob Tkinter, iPerf2 und iPerf3 daraus starten.
+5. **Schnelltest separat beschleunigen.** Wiederholte PowerShell-Starts durch gebündelte oder direkte Windows-Abfragen reduzieren. Die Dauer einer schnellen ersten Einschätzung und einer ausführlichen Paketverlustmessung getrennt prüfen. Adapterbindung und Routenprüfung bei gleichzeitig aktivem LAN und WLAN verifizieren. Durchsatztests mit FRITZ!Box und iPerf3 bleiben verfügbar.
+
+## Abnahme auf Windows 11 x64
+
+- Die bestehende und die optimierte EXE auf demselben Rechner bei gleicher Auflösung und Windows-Skalierung vergleichen. Mit leerem und gefülltem Verlauf, ohne und mit geladenem Messbericht prüfen. Pro Klickfolge mehrere Durchläufe auswerten und typische sowie langsamere Wechsel dokumentieren.
+- Die Oberfläche zeigt beim wiederholten Wechsel zwischen Diagnose, Verlauf, Details und Einstellungen keinen sichtbaren schrittweisen Neuaufbau. Ein erneuter Wechsel auf eine unveränderte Seite löst keinen vollständigen Neuaufbau ihrer Zeichenelemente aus.
+- Unter englischer und deutscher Oberfläche prüfen, dass Auswahl, Verlauf, Diagramme und laufender Messstatus beim Wechsel korrekt bleiben.
+- Die Auswertung nennt getrennt die Zeiten für EXE-Start, Menüwechsel und Messung. CPU-Last und Arbeitsspeicher während des Menüwechsels und im Leerlauf zeigen, ob es einen anhaltenden Ressourcenbedarf gibt.
