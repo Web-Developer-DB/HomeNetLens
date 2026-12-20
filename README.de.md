@@ -1,4 +1,4 @@
-# HomeNetLens 3.0 für Ubuntu und Windows
+# HomeNetLens für Ubuntu und Windows
 
 [English guide](README.md)
 
@@ -74,7 +74,7 @@ Die Linien zeigen die Reihenfolge der Ziele. Alle Messungen beginnen am Notebook
 
 Fehlt die Standardroute, bleibt die lokale Prüfung verfügbar. Für **Erweiterte Testoptionen → Lokaler Durchsatz (iPerf3)** brauchst du ein zweites Gerät als Gegenstelle.
 
-Die Versionen 2.5, 2.6 und 3.0 teilen sich die Messhistorie und die Servereinstellungen. Umbenennen und Löschen wirkt in allen Versionen. Beim Öffnen einer früheren Messung zeigt der Netzplan die gespeicherten Werte. Mit **Zurück zum Test** kehrst du zur aktuellen Adapterauswahl zurück.
+Unter Ubuntu teilen sich die Versionen 2.5, 2.6 und 3.x die Messhistorie und die Servereinstellungen. Umbenennen und Löschen wirkt in allen Versionen. Beim Öffnen einer früheren Messung zeigt der Netzplan die gespeicherten Werte. Mit **Zurück zum Test** kehrst du zur aktuellen Adapterauswahl zurück.
 
 Prüfe exportierte Berichte, bevor du sie weitergibst. Sie können Netzwerknamen, IP-Adressen, Gerätekennungen, Messorte und Befehlsausgaben enthalten.
 

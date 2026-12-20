@@ -565,6 +565,88 @@ class PlanTests(unittest.TestCase):
                 root.after_cancel(timer)
             root.destroy()
 
+    def test_menu_switch_reuses_the_network_map_and_updates_on_return(self):
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError as exc:
+            self.skipTest(str(exc))
+        root.attributes('-alpha', 0)
+        try:
+            ui = app.App(root)
+            root.geometry('1000x690')
+            root.update()
+            map_items = ui.map_canvas.find_all()
+            metric_items = ui.metrics.find_all()
+            self.assertTrue(map_items and metric_items)
+
+            with patch.object(app, 'plan_art', wraps=app.plan_art) as map_art, \
+                    patch.object(app, 'metric_art', wraps=app.metric_art) as metrics_art:
+                for page in (ui.history_page, ui.details, ui.settings_page, ui.dash) * 2:
+                    ui.nav[str(page)].invoke()
+                    root.update()
+                    self.assertEqual(ui.pages.select(), str(page))
+                self.assertEqual(ui.map_canvas.find_all(), map_items)
+                self.assertEqual(ui.metrics.find_all(), metric_items)
+                map_art.assert_not_called()
+                metrics_art.assert_not_called()
+
+            ui.nav[str(ui.settings_page)].invoke()
+            root.update()
+            ui.running = True
+            ui.status.set('Laufende Messung aktualisiert')
+            root.update()
+            note = ui.map_items.items['note'][0]
+            self.assertNotEqual(ui.map_canvas.itemcget(note, 'text'), ui.status.get())
+            ui.nav[str(ui.dash)].invoke()
+            root.update()
+            self.assertEqual(ui.map_canvas.itemcget(note, 'text'), ui.status.get())
+            self.assertTrue(ui.halt.winfo_ismapped())
+            self.assertEqual(ui.map_canvas.find_all(), map_items)
+        finally:
+            for timer in root.tk.splitlist(root.tk.call('after', 'info')):
+                root.after_cancel(timer)
+            root.destroy()
+
+    def test_detail_charts_reuse_canvas_items_until_data_changes(self):
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError as exc:
+            self.skipTest(str(exc))
+        root.attributes('-alpha', 0)
+        try:
+            ui = app.App(root)
+            root.geometry('1000x690')
+            root.update()
+            legacy = self.home()
+            legacy['app_version'] = '3.0'
+            ui.show(legacy)
+            root.update()
+            self.assertEqual(ui.server_summary.get(), app.tr('Keine Servermessung'))
+            self.assertFalse(ui.canvas.find_all())
+            ui.nav[str(ui.details)].invoke()
+            ui.detail_tabs.select(2)
+            root.update()
+            first = ui.canvas.find_all()
+            self.assertTrue(first)
+            ui.nav[str(ui.history_page)].invoke()
+            root.update()
+            ui.nav[str(ui.details)].invoke()
+            root.update()
+            self.assertEqual(ui.canvas.find_all(), first)
+
+            ui.nav[str(ui.settings_page)].invoke()
+            ui.show(self.home())
+            root.update()
+            self.assertEqual(ui.canvas.find_all(), first)
+            ui.nav[str(ui.details)].invoke()
+            root.update()
+            self.assertTrue(ui.canvas.find_all())
+            self.assertNotEqual(ui.canvas.find_all(), first)
+        finally:
+            for timer in root.tk.splitlist(root.tk.call('after', 'info')):
+                root.after_cancel(timer)
+            root.destroy()
+
     def test_end_to_end(self):
         self.run_diagnostics()
 
@@ -606,7 +688,7 @@ class PlanTests(unittest.TestCase):
                 root.update()
                 self.assertFalse(ui.running)
                 self.assertEqual(ui.current['adapter']['type'],kind)
-                self.assertEqual(ui.current['app_version'],'3.0')
+                self.assertEqual(ui.current['app_version'], app.APP_VERSION)
                 self.assertEqual(ui.current['mode'],'quick')
                 self.assertIn('Internet',ui.current['pings'])
                 self.assertNotIn('servers',ui.current)

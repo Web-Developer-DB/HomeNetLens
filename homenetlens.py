@@ -25,8 +25,8 @@ import http.client
 
 import hn_windows
 
-APP_VERSION = '3.0'
-MULTI_SERVER_VERSIONS = ('2.2','2.3','2.4','2.5','2.6','2.6.1','2.6.2',APP_VERSION)
+APP_VERSION = '3.0.1'
+MULTI_SERVER_VERSIONS = ('2.2','2.3','2.4','2.5','2.6','2.6.1','2.6.2','3.0',APP_VERSION)
 WINDOWS = sys.platform == 'win32'
 UI_FONT = 'Segoe UI' if WINDOWS else 'Ubuntu'
 
@@ -1655,6 +1655,30 @@ class ToolDialog:
             self.note.configure(text=tr('Einrichtung abgeschlossen. Beim Schließen werden die Adapter neu erkannt.'))
 
 
+class CanvasItems:
+    """Keep the network map's Canvas items and update only changed properties."""
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        self.items = {}
+
+    def put(self, name, kind, x, y, **options):
+        coords = (x, y)
+        item = self.items.get(name)
+        if item is None:
+            number = getattr(self.canvas, 'create_' + kind)(x, y, **options)
+        else:
+            number, previous_coords, previous_options = item
+            if coords != previous_coords:
+                self.canvas.coords(number, x, y)
+            changed = {key: value for key, value in options.items()
+                       if value != previous_options.get(key)}
+            if changed:
+                self.canvas.itemconfigure(number, **changed)
+        self.items[name] = (number, coords, options)
+        return number
+
+
 class App:
     def __init__(self,root):
         self.root = root
@@ -1721,7 +1745,12 @@ class App:
             v.pack(fill='x')
             n=tk.Label(f,text=tr('Noch offen'),bg='white',fg='#475467',anchor='w',justify='left',wraplength=240)
             n.pack(fill='x'); self.cards[key]=(v,n)
-            f.bind('<Configure>',lambda e,n=n,v=v: [w.configure(wraplength=max(80,e.width-26)) for w in (v,n)])
+            def wrap_card(event, labels=(v, n)):
+                width = max(80, event.width-26)
+                for widget in labels:
+                    if int(widget.cget('wraplength')) != width:
+                        widget.configure(wraplength=width)
+            f.bind('<Configure>', wrap_card)
         def wheel(e):
             if str(e.widget).startswith(str(card_area)):
                 card_canvas.yview_scroll(-1 if e.num==4 or e.delta>0 else 1,'units')
@@ -1736,7 +1765,8 @@ class App:
         sy=ttk.Scrollbar(frame,command=self.server_tree.yview); sx=ttk.Scrollbar(frame,orient='horizontal',command=self.server_tree.xview); self.server_tree.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
         frame.rowconfigure(0,weight=1); frame.columnconfigure(0,weight=1); self.server_tree.grid(row=0,column=0,sticky='nsew'); sy.grid(row=0,column=1,sticky='ns'); sx.grid(row=1,column=0,sticky='ew')
         for k,color in COLORS.items():self.server_tree.tag_configure(k,foreground=color)
-        self.server_canvas=tk.Canvas(st,bg='white',height=170,highlightthickness=0); self.server_canvas.pack(fill='both',expand=True,pady=(8,0)); self.server_rows=[]; self.server_canvas.bind('<Configure>',lambda e:self.draw_servers())
+        self.server_canvas=tk.Canvas(st,bg='white',height=170,highlightthickness=0); self.server_canvas.pack(fill='both',expand=True,pady=(8,0)); self.server_rows=[]; self.server_canvas.bind('<Configure>', self.request_plots)
+        self.server_canvas.bind('<Map>', self.request_plots)
         plots = ttk.Frame(nb,padding=8)
         nb.add(plots,text=tr('Latenzverlauf'))
         self.canvas = tk.Canvas(plots,bg='white',highlightthickness=0)
@@ -1744,7 +1774,9 @@ class App:
         plot_scroll.pack(side='right',fill='y')
         self.canvas.configure(yscrollcommand=plot_scroll.set)
         self.canvas.pack(fill='both',expand=True)
-        self.canvas.bind('<Configure>',lambda e:self.draw())
+        self.canvas.bind('<Configure>', self.request_plots)
+        self.canvas.bind('<Map>', self.request_plots)
+        self.detail_tabs.bind('<<NotebookTabChanged>>', self.request_plots)
         h=self.history_page
         ttk.Label(h,text=tr('Messverlauf'),font=(UI_FONT,-22,'bold')).pack(anchor='w',pady=(0,10))
         actions=ttk.Frame(h); actions.pack(fill='x',pady=(0,5))
@@ -1814,7 +1846,14 @@ class App:
         self.advanced_page = ttk.Frame(self.pages)
         self.nav={}
         self.pending_redraw = None
+        self.pending_plots = None
+        self.active_page = None
         self.background_key = None
+        self.metric_background_key = None
+        self.server_plot_key = None
+        self.ping_plot_key = None
+        self.plotted_pings = None
+        self.map_note_key = None
         self.historical=False
         self.plan_adapter=None
         self.fit_fonts={}
@@ -1848,15 +1887,22 @@ class App:
         button.icon=img
         return button
 
-    def page_changed(self,event=None):
-        active = self.pages.select()
-        if active == str(self.advanced_page):
-            active = str(self.dash)
-        if active == str(self.settings_page):
-            self.update_tool_count()
+    def page_changed(self, event=None):
+        page = self.pages.select()
+        if page == self.active_page:
+            return
+        self.active_page = page
+        active = str(self.dash) if page == str(self.advanced_page) else page
         for key, button in self.nav.items():
-            button.configure(style='Active.TButton' if active == key else 'Nav.TButton')
-        self.request_map()
+            style = 'Active.TButton' if active == key else 'Nav.TButton'
+            if button.cget('style') != style:
+                button.configure(style=style)
+        if page == str(self.settings_page):
+            self.update_tool_count()
+        elif page == str(self.dash):
+            self.request_map()
+        elif page == str(self.details):
+            self.request_plots()
 
     def build_settings(self):
         panel = ttk.Frame(self.settings_page, padding=(24,20))
@@ -2074,6 +2120,7 @@ class App:
         self.reload.configure(text='')
         self.reload.pack(side='left',padx=(4,0))
         self.mode_picker=ttk.Combobox(tools,values=[tr(title) for title in PLAN_MODES.values()],state='readonly',width=15,font=(UI_FONT,-14))
+        self.mode_picker.set(tr(PLAN_MODES[self.mode.get()]))
         self.mode_picker.bind('<<ComboboxSelected>>',self.pick_mode)
         self.go=self.icon_button(tools,tr('Test starten'),'play',self.plan_launch,'Main')
         self.halt=self.icon_button(tools,tr('Stoppen'),'stop',self.stop_measurement,'Halt')
@@ -2092,6 +2139,8 @@ class App:
         self.action=ttk.Button(self.map_canvas,style='Action.TButton',cursor='hand2')
         self.metrics=tk.Canvas(area,bg=WASH,highlightthickness=0,height=116,width=1)
         self.metrics.pack(fill='x',pady=(14,8))
+        self.map_items = CanvasItems(self.map_canvas)
+        self.metric_items = CanvasItems(self.metrics)
         footer=ttk.Frame(area)
         footer.pack(fill='x')
         self.more=self.icon_button(footer,tr('Technische Details'),'arrow',
@@ -2104,7 +2153,6 @@ class App:
         self.map_canvas.bind('<Configure>', self.request_map)
         self.map_canvas.bind('<Map>',self.request_map)
         self.status.trace_add('write',self.request_map)
-        self.summary.trace_add('write',self.request_map)
 
 
     def place_choices(self):
@@ -2144,7 +2192,6 @@ class App:
         self.summary.set('')
         self.status.set('')
         self.show_servers([])
-        self.draw()
         self.raw.configure(state='normal')
         self.raw.delete('1.0','end')
         self.raw.configure(state='disabled')
@@ -2184,13 +2231,13 @@ class App:
         self.root.after_idle(lambda:self.history_status.set(
             tr('Mit Strg eine {}-Messung auswählen. Für automatische Vergleiche beiden Messungen denselben Ortsnamen geben.', adapter_name(other))))
 
-    def request_map(self,*args):
-        if self.pending_redraw is None:
-            self.pending_redraw=self.root.after_idle(self.paint_map)
+    def request_map(self, *_):
+        if self.pending_redraw is None and self.pages.select() == str(self.dash):
+            self.pending_redraw = self.root.after_idle(self.paint_map)
 
     def paint_map(self):
-        self.pending_redraw=None
-        if not self.root.winfo_exists():
+        self.pending_redraw = None
+        if self.pages.select() != str(self.dash) or not self.map_canvas.winfo_ismapped():
             return
         dev=next(iter(self.tree.selection()),'')
         current=self.items.get(dev,{})
@@ -2199,45 +2246,58 @@ class App:
         if not r and self.manual.get().strip():
             a=dict(a, manual_gateway=self.manual.get().strip())
         mode = self.mode.get()
-        self.mode_picker.set(tr(PLAN_MODES.get(mode, MODES[mode])))
-        if self.historical and r:
+        showing_history = self.historical and r is not None
+        picker_text = (tr(MODES.get(r.get('mode'), 'Messverlauf')) if showing_history else
+                       tr(PLAN_MODES.get(mode, MODES[mode])))
+        if self.mode_picker.get() != picker_text:
+            self.mode_picker.set(picker_text)
+        place_var = self.view_place if showing_history else self.label
+        if showing_history and self.view_place.get() != r['label']:
             self.view_place.set(r['label'])
-            self.place.configure(textvariable=self.view_place)
-            self.place.state(['disabled'])
-            self.mode_picker.state(['disabled'])
-            self.mode_picker.set(tr(MODES.get(r.get('mode'),'Messverlauf')))
-        elif not self.running:
-            if str(self.place.cget('textvariable'))!=str(self.label):
-                self.place.configure(textvariable=self.label)
-            self.place.state(['!disabled'])
-            self.mode_picker.state(['!disabled'])
-        if self.historical or self.running:
+        if str(self.place.cget('textvariable')) != str(place_var):
+            self.place.configure(textvariable=place_var)
+        locked = self.historical or self.running
+
+        def set_disabled(widget, disabled):
+            if widget.instate(['disabled']) != disabled:
+                widget.state(['disabled'] if disabled else ['!disabled'])
+
+        set_disabled(self.place, locked)
+        set_disabled(self.mode_picker, locked)
+        if locked and self.plan_options.winfo_manager():
             self.plan_options.pack_forget()
-        elif not self.plan_options.winfo_manager():
+        elif not locked and not self.plan_options.winfo_manager():
             self.plan_options.pack(before=self.map_canvas, fill='x', pady=(0,6))
-        if mode == 'quick':
+        if mode == 'quick' and not self.plan_download.winfo_manager():
             self.plan_download.pack(side='left')
-        else:
+        elif mode != 'quick' and self.plan_download.winfo_manager():
             self.plan_download.pack_forget()
-        for name,b in self.kinds.items():
-            b.configure(style='Active.TButton' if a.get('type')==name else 'Action.TButton')
-            b.state(['disabled'] if self.running or self.historical or not any(x['type']==name for x in self.items.values()) else ['!disabled'])
+        kinds = {item['type'] for item in self.items.values()}
+        for name, button in self.kinds.items():
+            style = 'Active.TButton' if a.get('type') == name else 'Action.TButton'
+            if button.cget('style') != style:
+                button.configure(style=style)
+            set_disabled(button, locked or name not in kinds)
         if self.running:
-            self.go.pack_forget()
+            if self.go.winfo_manager():
+                self.go.pack_forget()
             if not self.halt.winfo_manager():
-                self.halt.pack(side='right',before=self.mode_picker)
-            self.halt.state(['disabled'] if self.cancel_event and self.cancel_event.is_set() else ['!disabled'])
+                self.halt.pack(side='right', before=self.mode_picker)
+            set_disabled(self.halt, bool(self.cancel_event and self.cancel_event.is_set()))
         else:
-            self.halt.pack_forget()
+            if self.halt.winfo_manager():
+                self.halt.pack_forget()
             if not self.go.winfo_manager():
-                self.go.pack(side='right',before=self.mode_picker)
+                self.go.pack(side='right', before=self.mode_picker)
             title = (tr('Zurück zum Test') if self.historical else tr('Neu messen') if r else
-                     tr('Schnelltest starten') if self.mode.get() == 'quick' else tr('Test starten'))
-            self.go.configure(text='  '+title)
-            self.go.state(['!disabled'] if self.historical or not self.start.instate(['disabled']) else ['disabled'])
+                     tr('Schnelltest starten') if mode == 'quick' else tr('Test starten'))
+            text = '  ' + title
+            if self.go.cget('text') != text:
+                self.go.configure(text=text)
+            set_disabled(self.go, not self.historical and self.start.instate(['disabled']))
         c=self.map_canvas
         width,height=c.winfo_width(),c.winfo_height()
-        if width<100 or height<180 or self.pages.select()!=str(self.dash):
+        if width < 100 or height < 180:
             return
         wifi=a.get('type')=='WLAN'
         fritz = (r.get('mode') if r else self.mode.get()) == 'fritz'
@@ -2262,18 +2322,21 @@ class App:
             view['title']=tr('Verlauf · ')+r['label']+' · '+view['title']
         band=height-86
         key=(width,height,tuple(view['nodes']),view['status'],wifi)
-        if key!=self.background_key:
-            self.background_key=key
-            self.map_image=photo(plan_art(*key),self.root)
-            self.metric_image=photo(metric_art(width,116,wifi),self.root)
-        c.delete('all')
-        c.create_image(0,0,anchor='nw',image=self.map_image)
+        if key != self.background_key:
+            self.map_image = photo(plan_art(*key), self.root)
+            self.background_key = key
+        metric_key = (width, wifi)
+        if metric_key != self.metric_background_key:
+            self.metric_image = photo(metric_art(width, 116, wifi), self.root)
+            self.metric_background_key = metric_key
+        self.map_items.put('background', 'image', 0, 0, anchor='nw', image=self.map_image)
         y=(band-50)//2
         device = adapter_name(a.get('type', '')) or tr('Keine Verbindung gewählt')
         for i,(name,subtitle) in enumerate([(tr('Notebook'),device),('Router',view['router']),('Internet',view['internet'].replace('.', ',' if LANGUAGE == 'de' else '.'))]):
             x=round(width*(.19+.31*i))
-            c.create_text(x,y+58,text=name,font=(UI_FONT,-16,'bold'),fill=INK)
-            c.create_text(x,y+79,text=subtitle,font=(UI_FONT,-13),fill=SOFT,width=int(width*.29),justify='center')
+            self.map_items.put(('node', i), 'text', x, y+58, text=name, font=(UI_FONT,-16,'bold'), fill=INK)
+            self.map_items.put(('subtitle', i), 'text', x, y+79, text=subtitle, font=(UI_FONT,-13),
+                               fill=SOFT, width=int(width*.29), justify='center')
         if self.running:
             title,command=tr('Messwerte ansehen'),lambda:self.pages.select(self.details)
         elif no_ip:
@@ -2288,9 +2351,12 @@ class App:
             title, command = '', None
         available = width - 80
         if title:
-            self.action.configure(text=title+'  →', command=command)
-            c.create_window(width-18, band+43, window=self.action, anchor='e')
-            available = width - self.action.winfo_reqwidth() - 108
+            text = title + '  →'
+            if self.action.cget('text') != text:
+                self.action.configure(text=text, command=command)
+            available = max(80, width - self.action.winfo_reqwidth() - 108)
+        self.map_items.put('action', 'window', width-18, band+43, window=self.action,
+                           anchor='e', state='normal' if title else 'hidden')
         def fitted(text,font,limit):
             if font not in self.fit_fonts:
                 self.fit_fonts[font]=tkfont.Font(root=self.root,font=font)
@@ -2306,24 +2372,37 @@ class App:
                     hi=pos-1
             return text[:lo]+'…'
         font=(UI_FONT,-17,'bold')
-        c.create_text(52,band+22,anchor='w',text=fitted(view['title'],font,available),font=font,fill=INK)
-        f=(UI_FONT,-14)
-        note=c.create_text(52,band+38,anchor='nw',text=view['info'],font=f,fill=SOFT,width=available)
-        if c.bbox(note)[3]>height-3:
-            c.itemconfigure(note,text=fitted(view['info'],f,available))
-        metrics=self.metrics
-        metrics.delete('all')
-        metrics.create_image(0,0,image=self.metric_image,anchor='nw')
+        self.map_items.put('headline', 'text', 52, band+22, anchor='w',
+                           text=fitted(view['title'], font, available), font=font, fill=INK)
+        font = (UI_FONT, -14)
+        note_key = (view['info'], available, height-band)
+        if note_key != self.map_note_key:
+            self.map_note_text = view['info']
+        note = self.map_items.put('note', 'text', 52, band+38, anchor='nw', text=self.map_note_text,
+                                  font=font, fill=SOFT, width=available)
+        if note_key != self.map_note_key:
+            if c.bbox(note)[3] > height-3:
+                self.map_note_text = fitted(view['info'], font, available)
+                self.map_items.put('note', 'text', 52, band+38, anchor='nw', text=self.map_note_text,
+                                   font=font, fill=SOFT, width=available)
+            self.map_note_key = note_key
+        self.metric_items.put('background', 'image', 0, 0, image=self.metric_image, anchor='nw')
         third = tr('Zur FRITZ!Box') if fritz else tr('WLAN-Signal') if wifi else tr('Kabelverbindung')
         if fritz and (not r or not r['valid'] or self.running):
             view['metrics'][2] = ('—', '', tr('Notebook → FRITZ!Box'))
         for j,(k,(num,unit,desc)) in enumerate(zip((tr('Antwortzeit'),tr('Fehlende Antworten'),third),view['metrics'])):
             left=round(j*(width+14)/3)
-            metrics.create_text(left+44,27,anchor='w',text=k,fill=SOFT,font=(UI_FONT,-14))
-            font=(UI_FONT,-26 if len(num)<=10 else -21,'bold')
-            value=metrics.create_text(left+18,59,anchor='w',text=num,fill=INK,font=font)
-            metrics.create_text(metrics.bbox(value)[2]+5,63,anchor='w',text=unit,fill=SOFT,font=(UI_FONT,-14))
-            metrics.create_text(left+18,91,anchor='w',text=fitted(desc,(UI_FONT,-13),width//3-48),fill=AMBER if view['nodes'][1 if j<2 else 0]=='warn' else SOFT,font=(UI_FONT,-13))
+            self.metric_items.put(('label', j), 'text', left+44, 27, anchor='w', text=k,
+                                  fill=SOFT, font=(UI_FONT,-14))
+            font = (UI_FONT, -26 if len(num) <= 10 else -21, 'bold')
+            value = self.metric_items.put(('value', j), 'text', left+18, 59, anchor='w', text=num,
+                                          fill=INK, font=font)
+            self.metric_items.put(('unit', j), 'text', self.metrics.bbox(value)[2]+5, 63, anchor='w',
+                                  text=unit, fill=SOFT, font=(UI_FONT,-14))
+            color = AMBER if view['nodes'][1 if j < 2 else 0] == 'warn' else SOFT
+            self.metric_items.put(('description', j), 'text', left+18, 91, anchor='w',
+                                  text=fitted(desc, (UI_FONT,-13), width//3-48), fill=color,
+                                  font=(UI_FONT,-13))
         line=self.status.get()
         if r and not line.startswith(tr('Speichern fehlgeschlagen')):
             line=f"{r['label']}  ·  {r['time'][:16].replace('T','  ')}  ·  {tr(MODES.get(r.get('mode'),'Messung'))}"
@@ -2335,7 +2414,9 @@ class App:
             else:
                 seconds += {'iperf': 20, 'fritz': FRITZ_SECONDS}.get(mode, 0)
                 line = tr('Geschätzte Dauer · {} Sekunden', seconds)
-        self.info_line.set('  '+fitted(line,(UI_FONT,-13),width-260))
+        text = '  ' + fitted(line, (UI_FONT,-13), width-260)
+        if self.info_line.get() != text:
+            self.info_line.set(text)
 
     def lock_options(self, locked):
         if locked:
@@ -2595,12 +2676,37 @@ class App:
             self.server_tree.insert('','end',values=(r['name'],tr('Gesamt'),num(p['avg'],' ms'),num(p['loss'],' %'),num(p['https'],' ms'),num(r['median'],' Mbit/s'),'—',r['note']+(tr(' · IP-Wechsel: Ping einzeln prüfen') if p['mixed'] else '')),tags=(r['status'],))
             for i,a in enumerate(r['attempts'],1):
                 p=a.get('ping') or {}; self.server_tree.insert('','end',values=('   ↳ '+a.get('remote_ip',''),i,num(p.get('avg'),' ms'),num(p.get('loss'),' %'),num(a.get('https_ms'),' ms'),num(a['mbps'],' Mbit/s'),num(a['bytes']/1e6,' MB'),saved_note(a['note'])),tags=('OFFEN' if a['mbps'] is None else 'INFO',))
-        self.draw_servers()
+        self.request_plots()
+
+    def request_plots(self, *_):
+        if self.pending_plots is None and self.pages.select() == str(self.details):
+            self.pending_plots = self.root.after_idle(self.paint_plots)
+
+    def paint_plots(self):
+        self.pending_plots = None
+        if self.pages.select() != str(self.details):
+            return
+        if self.canvas.winfo_ismapped():
+            self.draw()
+        elif self.server_canvas.winfo_ismapped():
+            self.draw_servers()
 
     def draw_servers(self):
-        c=self.server_canvas; c.delete('all'); rows=self.server_rows
-        if not rows:return
-        w=max(c.winfo_width(),300); left=min(220,w*.35); right=max(left+20,w-100); vmax=max([1]+[r['median'] for r in rows if r['median'] is not None]); c.configure(height=max(100,30*len(rows)+20))
+        c = self.server_canvas
+        rows = self.server_rows
+        w = max(c.winfo_width(), 300)
+        key = (w, tuple((r['name'], r['median'], r['status']) for r in rows))
+        if key == self.server_plot_key:
+            return
+        self.server_plot_key = key
+        c.delete('all')
+        if not rows:
+            return
+        left=min(220,w*.35); right=max(left+20,w-100)
+        vmax=max([1]+[r['median'] for r in rows if r['median'] is not None])
+        height = max(100, 30*len(rows)+20)
+        if int(c.cget('height')) != height:
+            c.configure(height=height)
         for i,r in enumerate(rows):
             y=15+i*30; c.create_text(5,y,anchor='w',text=r['name'][:29]); v=r['median']; color=COLORS[r['status']]
             if v is None:c.create_text(left,y,anchor='w',text=tr('Nicht verfügbar'),fill=color);continue
@@ -2810,7 +2916,6 @@ class App:
         self.result_title.set(tr('Messung: {} · {} · {}', label, adapter_display(a), a['source']))
         self.summary.set('')
         self.status.set(tr('Messung läuft …'))
-        self.draw()
         self.show_servers([])
         self.nb.select(self.dash)
         self.raw.configure(state='normal'); self.raw.delete('1.0','end'); self.raw.configure(state='disabled')
@@ -2859,7 +2964,7 @@ class App:
         raw = r.get('raw')
         if not isinstance(raw, dict) or not all(isinstance(v, str) for v in raw.values()):
             raw = {tr('Hinweis'): tr('Rohdaten fehlen oder sind ungültig.')}
-        self.summary.set(display_summary(r)); self.raw.configure(state='normal'); self.raw.delete('1.0','end'); self.raw.insert('1.0','\n\n'.join(k+'\n'+v for k,v in raw.items())); self.raw.configure(state='disabled'); self.draw(); self.show_servers(r.get('servers',[]),legacy='servers' not in r and r.get('app_version') not in MULTI_SERVER_VERSIONS);
+        self.summary.set(display_summary(r)); self.raw.configure(state='normal'); self.raw.delete('1.0','end'); self.raw.insert('1.0','\n\n'.join(k+'\n'+v for k,v in raw.items())); self.raw.configure(state='disabled'); self.show_servers(r.get('servers',[]),legacy='servers' not in r and r.get('app_version') not in MULTI_SERVER_VERSIONS);
         if not r['valid']: self.server_summary.set(tr('UNGÜLTIGE MESSUNG – Adapterverbindung geändert. ')+self.server_summary.get())
 
     def poll(self):
@@ -2884,13 +2989,13 @@ class App:
                         self.summary.set(tr('Unvollständige Messung verworfen. Neue Messung kann gestartet werden.'))
                         self.status.set(tr('Messung gestoppt. Frühere Messungen bleiben erhalten.'))
                         for k in self.cards: self.set_value(k,{'value':'—','status':'OFFEN','note':tr('Abgebrochen')})
-                        self.show_servers([]); self.draw()
+                        self.show_servers([])
                         self.raw.configure(state='normal'); self.raw.delete('1.0','end'); self.raw.configure(state='disabled')
                         continue
                     if kind=='error':
                         self.status.set(tr('Messfehler: ')+x); self.result_title.set(tr('Messung fehlgeschlagen – nicht gespeichert'))
                         for k in self.cards: self.set_value(k,{'value':'—','status':'OFFEN','note':tr('Messfehler')})
-                        self.show_servers([]); self.draw()
+                        self.show_servers([])
                         messagebox.showerror(tr('Messfehler'),x);continue
                     if self.next_servers and 'servers' in x:
                         self.next_servers = None
@@ -2903,7 +3008,15 @@ class App:
         self.root.after(100,self.poll)
 
     def draw(self):
-        c=self.canvas; c.delete('all'); w=max(c.winfo_width(),100); h=max(c.winfo_height(),100); ps=(self.current or {}).get('pings',{})
+        c = self.canvas
+        w, h = max(c.winfo_width(), 100), max(c.winfo_height(), 100)
+        pings = self.current.get('pings') if self.current else None
+        key = (w, h)
+        if key == self.ping_plot_key and pings is self.plotted_pings:
+            return
+        self.ping_plot_key, self.plotted_pings = key, pings
+        ps = pings or {}
+        c.delete('all')
         if not ps:c.configure(scrollregion=(0,0,w,h));c.create_text(w/2,h/2,text=tr('Noch keine Ping-Messung'));return
         c.create_text(12,10,anchor='nw',text=tr('Ping-Zeit in ms · Rot = keine Antwort'),font=('TkDefaultFont',11,'bold'))
         height=max(82,(h-35)/len(ps))
@@ -3063,7 +3176,7 @@ class App:
             self.historical=False
             self.current=None; self.current_path=None; self.result_title.set(tr('Keine Messung geöffnet')); self.summary.set('')
             for k in self.cards: self.set_value(k,{'value':'—','status':'OFFEN','note':tr('Nicht gemessen')})
-            self.raw.configure(state='normal'); self.raw.delete('1.0','end'); self.raw.configure(state='disabled'); self.draw(); self.show_servers([])
+            self.raw.configure(state='normal'); self.raw.delete('1.0','end'); self.raw.configure(state='disabled'); self.show_servers([])
         self.load_history(); self.status.set(tr('{} Messung(en) gelöscht.', len(deleted)))
         if errors: messagebox.showerror(tr('Löschen teilweise fehlgeschlagen'),'\n'.join(errors),parent=self.root)
 
