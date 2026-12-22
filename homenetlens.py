@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Home network diagnostics for Linux and Windows."""
 import concurrent.futures as cf
+from collections import OrderedDict
 import datetime as dt
 import gc
 import ipaddress
@@ -24,9 +25,10 @@ from io import BytesIO
 import http.client
 
 import hn_windows
+import hn_advice
 
-APP_VERSION = '3.0.1'
-MULTI_SERVER_VERSIONS = ('2.2','2.3','2.4','2.5','2.6','2.6.1','2.6.2','3.0',APP_VERSION)
+APP_VERSION = '3.1.0'
+MULTI_SERVER_VERSIONS = ('2.2','2.3','2.4','2.5','2.6','2.6.1','2.6.2','3.0','3.0.1','3.0.2',APP_VERSION)
 WINDOWS = sys.platform == 'win32'
 UI_FONT = 'Segoe UI' if WINDOWS else 'Ubuntu'
 
@@ -62,6 +64,7 @@ FIELDS = [
     ('internet_latency6', 'Ping Ø · Internet IPv6')
 ]
 INTERNET6 = '2606:4700:4700::1111'
+INTERNET_PING_TARGETS = {'Internet': '1.1.1.1', 'Internet 2': '8.8.8.8', 'Internet IPv6': INTERNET6}
 MODES = {'local': 'Nur Heimnetz', 'ping': 'Heimnetz + Internet-Ping',
          'download': 'Mit Internet-Download', 'iperf': 'Lokaler Durchsatz (iPerf3)',
          'quick': 'Schnelldiagnose', 'fritz': 'FRITZ!Box messen (iPerf2)'}
@@ -455,14 +458,22 @@ def ping(dev,target,count,src=None):
     r,diagnostic=route_details(dev,target,src)
     if not r: return None,diagnostic+tr('\nKeine Route über den gewählten Adapter.')
     if WINDOWS:
+        timeout = (hn_windows.INTERNET_ECHO_TIMEOUT_MS if target in INTERNET_PING_TARGETS.values()
+                   else hn_windows.DEFAULT_ECHO_TIMEOUT_MS)
+        events = []
+        def trace():
+            return f'\nICMP timeout_ms={timeout}\nICMP events: ' + json.dumps(events)
         try:
             effective, path = hn_windows.lookup_route(run, dev, target, r['prefsrc'], constrain=False)
             if not effective:
                 return None, path + tr('\nKeine Route über den gewählten Adapter.')
-            samples = hn_windows.echo_samples(dev, target, r['prefsrc'], count, pause, check_cancel)
+            samples = hn_windows.echo_samples(dev, target, r['prefsrc'], count, pause, check_cancel,
+                                              timeout_ms=timeout, events=events)
         except OSError as exc:
-            return None, f'{diagnostic}\n{exc}'
-        return ping_result(samples), diagnostic + '\nICMP ms: ' + json.dumps(samples)
+            return None, f'{diagnostic}\n{exc}' + trace()
+        result = ping_result(samples)
+        result.update(timeout_ms=timeout, icmp_events=events)
+        return result, diagnostic + '\nICMP ms: ' + json.dumps(samples) + trace()
     addr = ipaddress.ip_address(target)
     scoped = f'{target}%{dev}' if addr.version == 6 and addr.is_link_local else target
     rc,out,err=run(['ping',f'-{addr.version}','-n','-I',dev,'-i','0.2','-W','2','-c',str(count),scoped],count*.2+12)
@@ -483,6 +494,19 @@ def num(v,unit=''):
     return '—' if v is None else f'{v:.1f}{unit}'
 
 
+def internet_ping_note(p, fallback):
+    if not WINDOWS or not p or 'icmp_events' not in p:
+        return fallback
+    missed = p['sent'] - p['received']
+    if missed:
+        timeouts = sum(e['status'] == hn_windows.IP_REQ_TIMED_OUT for e in p['icmp_events'])
+        if timeouts == missed:
+            return tr('{} von {} ohne Antwort nach {} ms', missed, p['sent'], p['timeout_ms'])
+        return tr('{} von {} ohne Echo · Zeitlimit: {} · ICMP-Fehler: {}',
+                  missed, p['sent'], timeouts, missed - timeouts)
+    return tr('{} von {} Pings beantwortet', p['received'], p['sent'])
+
+
 def external_ping_values(pings):
     """RTT end-to-end from the selected adapter, not router-to-server only."""
     result={}
@@ -492,6 +516,8 @@ def external_ping_values(pings):
             'note':tr('{} · Max. {} · Schwankung {}', target, num(p.get('max'),' ms'), num(p.get('jitter'),' ms')) if p else tr('{} · Keine auswertbare Ping-Messung', target)}
         result['internet_loss'+suffix]={'value':num(loss,' %'),'status':loss_status(p) if loss is not None else 'OFFEN',
             'note':tr('{} / {} ohne Antwort · ICMP kann gedrosselt werden', p.get('sent',0)-p.get('received',0), p.get('sent',0)) if p else tr('Keine auswertbare Ping-Messung · Rohdaten prüfen')}
+        row = result['internet_loss'+suffix]
+        row['note'] = internet_ping_note(p, row['note'])
     return result
 
 
@@ -886,6 +912,8 @@ def display_values(report):
         for key, row in external_ping_values(pings).items():
             if key in rows:
                 rows[key]['note'] = row['note']
+        if WINDOWS and 'internet_loss6' in rows and pings.get('Internet IPv6'):
+            rows['internet_loss6']['note'] = internet_ping_note(pings.get('Internet IPv6'), INTERNET6)
         for suffix, name, addr, origin in [
                 ('', 'Router', 'router4', report.get('router4_origin', '')),
                 ('6', 'Router IPv6', 'gateway6', 'IPv6')]:
@@ -1071,7 +1099,8 @@ def measure(a,label,count,peer,servers,repeat,auto,notify, *, mode='local', targ
         targets['Router IPv6'] = a['gateway6']
     if mode in INTERNET_MODES:
         if has_default4(a):
-            targets.update({'Internet':'1.1.1.1','Internet 2':'8.8.8.8'})
+            for key in ('Internet', 'Internet 2'):
+                targets[key] = INTERNET_PING_TARGETS[key]
         if internet6(a):
             targets['Internet IPv6'] = INTERNET6
     if targets:
@@ -1102,7 +1131,7 @@ def measure(a,label,count,peer,servers,repeat,auto,notify, *, mode='local', targ
         put(key,**row)
     if 'Internet IPv6' in targets:
         ext = report['pings'].get('Internet IPv6')
-        put('internet_loss6',num(ext['loss'],' %') if ext else '—',loss_status(ext),INTERNET6)
+        put('internet_loss6',num(ext['loss'],' %') if ext else '–',loss_status(ext),internet_ping_note(ext, INTERNET6))
         avg = ext.get('avg') if ext else None
         put('internet_latency6',num(avg,' ms'),'INFO' if avg is not None else 'OFFEN',INTERNET6)
     if servers:
@@ -1158,11 +1187,22 @@ def measure(a,label,count,peer,servers,repeat,auto,notify, *, mode='local', targ
     return report
 
 
+def read_measurement(path):
+    """UTF-8 reports, with a fallback for older Windows reports written in the system encoding."""
+    try:
+        text = path.read_text(encoding='utf-8')
+    except UnicodeDecodeError:
+        if sys.platform != 'win32':
+            raise
+        text = path.read_text(encoding='locale')
+    return json.loads(text)
+
+
 def save_measurement_label(path,label,expected_label):
     """Nur den Messort ändern; vorhandene Messdaten atomar erhalten."""
     if path.parent!=STORE or not path.name.endswith('-v2.json') or path.is_symlink() or not path.is_file():
         raise OSError(tr('Kein regulärer Messdateipfad'))
-    r=json.loads(path.read_text(encoding='utf-8'))
+    r=read_measurement(path)
     if not isinstance(r,dict) or r.get('version')!=2 or r.get('label')!=expected_label or not isinstance(r.get('values'),dict):
         raise ValueError(tr('Messdatei wurde verändert oder ist ungültig. Bitte neu laden.'))
     r['label']=label
@@ -1679,8 +1719,24 @@ class CanvasItems:
         return number
 
 
+def adapter_snapshot_worker(results, cancel):
+    token = CANCEL.set(cancel)
+    try:
+        check_cancel()
+        items = adapters()
+        check_cancel()
+        result = (items, None, False)
+    except MeasurementCancelled:
+        result = (None, None, True)
+    except Exception as exc:
+        result = (None, str(exc), False)
+    finally:
+        CANCEL.reset(token)
+    results.put(('adapter_snapshot', result))
+
+
 class App:
-    def __init__(self,root):
+    def __init__(self,root, *, scan_on_start=True):
         self.root = root
         self.restart_requested = False
         self.tools_dialog = None
@@ -1689,6 +1745,9 @@ class App:
         root.geometry(f"{min(1050, root.winfo_screenwidth()-40)}x{min(715, root.winfo_screenheight()-90)}")
         root.minsize(850,620)
         self.q=queue.Queue(); self.cancel_event=None; self.closing=False; self.running=False; self.testdev=None; self.items={}; self.current=None; self.history={}; self.cards={}; self.current_path=None
+        self.network_action = None
+        self.network_cancel = None
+        self.network_context = None
         style = ttk.Style(root)
         style.theme_use('clam')
         root.configure(bg=WASH)
@@ -1738,9 +1797,24 @@ class App:
         card_canvas.bind('<Configure>',lambda e:card_canvas.itemconfigure(card_window,width=e.width))
         for col in range(3):
             grid.columnconfigure(col,weight=1,uniform='cards')
+        self.help_buttons = {}
         for key,title in FIELDS:
+            if WINDOWS and key.startswith('internet_loss'):
+                title = tr('Fehlende Ping-Antworten · {}', title.removeprefix('Verlust · '))
             f=tk.Frame(grid,bg='white',highlightbackground='#d0dbe4',highlightthickness=1,padx=10,pady=8)
-            tk.Label(f,text=tr(title),bg='white',fg='#344054',anchor='w').pack(fill='x')
+            if WINDOWS:
+                heading = tk.Frame(f, bg=PAPER)
+                heading.pack(fill='x')
+                help_button = tk.Button(heading, text='ⓘ', font=(UI_FONT,-17,'bold'), fg=TEAL,
+                                        bg=PAPER, activebackground=MINT, activeforeground=INK,
+                                        command=lambda k=key, name=tr(title): self.explain_metric(k, name),
+                                        cursor='hand2', relief='flat', bd=0, padx=4, pady=0, takefocus=True)
+                help_button.pack(side='right')
+                self.help_buttons[key] = help_button
+                tk.Label(heading,text=tr(title),bg=PAPER,fg=SOFT,font=(UI_FONT,-13,'bold'),
+                         anchor='w',justify='left',wraplength=210).pack(side='left',fill='x',expand=True)
+            else:
+                tk.Label(f,text=tr(title),bg='white',fg='#344054',anchor='w').pack(fill='x')
             v=tk.Label(f,text='—',bg='white',fg=COLORS['OFFEN'],font=('TkDefaultFont',19,'bold'),anchor='w',justify='left')
             v.pack(fill='x')
             n=tk.Label(f,text=tr('Noch offen'),bg='white',fg='#475467',anchor='w',justify='left',wraplength=240)
@@ -1794,8 +1868,26 @@ class App:
         hf.rowconfigure(0,weight=1); hf.columnconfigure(0,weight=1); self.hist.grid(row=0,column=0,sticky='nsew'); sy.grid(row=0,column=1,sticky='ns'); sx.grid(row=1,column=0,sticky='ew')
         self.hist.bind('<<TreeviewSelect>>',self.history_selection); self.hist.bind('<Double-1>',self.history_double_click); self.hist.bind('<F2>',self.rename_history); self.hist.bind('<Delete>',self.delete_history)
         raw=ttk.Frame(nb,padding=8); nb.add(raw,text=tr('Rohdaten')); self.raw=tk.Text(raw,wrap='word',state='disabled'); sy=ttk.Scrollbar(raw,command=self.raw.yview); self.raw.configure(yscrollcommand=sy.set); sy.pack(side='right',fill='y'); self.raw.pack(fill='both',expand=True)
-        bottom=ttk.Frame(self.details,padding=(12,0,12,8)); bottom.pack(fill='x'); ttk.Button(bottom,text=tr('JSON exportieren'),command=self.export).pack(side='left'); ttk.Label(bottom,text=tr('Grün = unauffällig · Orange = prüfen · Rot = Verlust / schwach · Blau = Messwert · Grau = offen')).pack(side='right')
-        self.mode_changed(); self.scan(); self.load_history(); self.request_map(); root.protocol('WM_DELETE_WINDOW',self.close); root.after(100,self.poll)
+        bottom=ttk.Frame(self.details,padding=(12,0,12,8))
+        if WINDOWS:
+            bottom.pack(side='bottom', before=nb, fill='x')
+        else:
+            bottom.pack(fill='x')
+        ttk.Button(bottom,text=tr('JSON exportieren'),command=self.export).pack(side='left')
+        if WINDOWS:
+            self.explain_button = ttk.Button(bottom, text=tr('Ergebnis erklären'), style='Action.TButton',
+                                             command=self.open_advice)
+            self.explain_button.pack(side='right')
+            self.explain_button.state(['disabled'])
+            ttk.Label(bottom, text=tr('ⓘ erklärt den jeweiligen Messwert.'), foreground=SOFT,
+                      font=(UI_FONT,-13)).pack(side='left',padx=16)
+            self.build_advice()
+        else:
+            ttk.Label(bottom,text=tr('Grün = unauffällig · Orange = prüfen · Rot = Verlust / schwach · Blau = Messwert · Grau = offen')).pack(side='right')
+        self.mode_changed()
+        if scan_on_start:
+            self.scan()
+        self.load_history(); self.request_map(); root.protocol('WM_DELETE_WINDOW',self.close); root.after(100,self.poll)
 
     def design(self, style):
         self.art = {}
@@ -1803,20 +1895,34 @@ class App:
                 ('Nav',PAPER,WASH,SOFT,PAPER),('Active',MINT,'#d7f0eb',TEAL,MINT),
                 ('Action',PAPER,'#eaf6f3',INK,EDGE),('Main',TEAL,'#056559',PAPER,TEAL),
                 ('Halt','#b43c34','#982b26',PAPER,'#b43c34'),('Quiet',WASH,'#e3edf2',SOFT,WASH)]:
-            def tile(bg,outline):
-                im = Image.new('RGBA',(96,96))
-                ImageDraw.Draw(im).rounded_rectangle((0,0,95,95),radius=34,fill=bg,outline=outline,width=4)
-                return photo(im.resize((24,24),Image.Resampling.LANCZOS),self.root)
-            images = tile(normal,border), tile(hover,hover), tile('#e3ebef','#e3ebef')
-            self.art[name]=images
-            element='Plan'+name+str(images[0])
-            style.element_create(element,'image',images[0],('disabled',images[2]),('active',images[1]),
-                                 border=10,padding=0,sticky='nsew')
-            style.layout(name+'.TButton',[(element,{'sticky':'nsew','children':[
-                ('Button.focus',{'sticky':'nsew','children':[
-                    ('Button.padding',{'sticky':'nsew','children':[('Button.label',{'sticky':'nsew'})]})]})]})])
-            style.configure(name+'.TButton',background=PAPER if name in ('Nav','Active') else WASH,width=0,padding=(11,9),font=(UI_FONT,-14,'bold'),foreground=text)
-            style.map(name+'.TButton',foreground=[('disabled','#5d717e')])
+            button_style = name + '.TButton'
+            if WINDOWS:
+                # Tk's image elements with nine-slice borders are expensive to paint
+                # on Windows. Keep glyphs, focus and state colors, not the PNG tiles.
+                style.layout(button_style, style.layout('TButton'))
+                style.configure(button_style, background=normal, bordercolor=border,
+                                lightcolor=normal, darkcolor=normal, relief='flat', borderwidth=1,
+                                width=0, padding=(11,9), font=(UI_FONT,-14,'bold'), foreground=text)
+                style.map(button_style, background=[('disabled','#e3ebef'),('pressed',hover),('active',hover)],
+                          bordercolor=[('disabled','#e3ebef'),('active',hover)],
+                          lightcolor=[('disabled','#e3ebef'),('active',hover)],
+                          darkcolor=[('disabled','#e3ebef'),('active',hover)],
+                          foreground=[('disabled','#5d717e')])
+            else:
+                def tile(bg,outline):
+                    im = Image.new('RGBA',(96,96))
+                    ImageDraw.Draw(im).rounded_rectangle((0,0,95,95),radius=34,fill=bg,outline=outline,width=4)
+                    return photo(im.resize((24,24),Image.Resampling.LANCZOS),self.root)
+                images = tile(normal,border), tile(hover,hover), tile('#e3ebef','#e3ebef')
+                self.art[name]=images
+                element='Plan'+name+str(images[0])
+                style.element_create(element,'image',images[0],('disabled',images[2]),('active',images[1]),
+                                     border=10,padding=0,sticky='nsew')
+                style.layout(name+'.TButton',[(element,{'sticky':'nsew','children':[
+                    ('Button.focus',{'sticky':'nsew','children':[
+                        ('Button.padding',{'sticky':'nsew','children':[('Button.label',{'sticky':'nsew'})]})]})]})])
+                style.configure(name+'.TButton',background=PAPER if name in ('Nav','Active') else WASH,width=0,padding=(11,9),font=(UI_FONT,-14,'bold'),foreground=text)
+                style.map(name+'.TButton',foreground=[('disabled','#5d717e')])
         style.layout('Pages.TNotebook.Tab',[])
         style.layout('Pages.TNotebook',[('Notebook.padding',{'sticky':'nsew'})])
         style.configure('Pages.TNotebook',borderwidth=0,tabmargins=0,padding=0,background=WASH)
@@ -1850,6 +1956,8 @@ class App:
         self.active_page = None
         self.background_key = None
         self.metric_background_key = None
+        self.map_art_cache = OrderedDict()
+        self.metric_art_cache = OrderedDict()
         self.server_plot_key = None
         self.ping_plot_key = None
         self.plotted_pings = None
@@ -1877,7 +1985,7 @@ class App:
         self.pages.pack(fill='both',expand=True)
         self.pages.bind('<<NotebookTabChanged>>',self.page_changed)
         self.root.bind('<F5>',lambda e:self.scan())
-        self.root.bind('<Escape>',lambda e:self.stop_measurement() if self.running else self.pages.select(self.dash))
+        self.root.bind('<Escape>',lambda e:self.stop_measurement() if self.busy else self.pages.select(self.dash))
 
     def icon_button(self,parent,title,icon,command,style='Action'):
         color=PAPER if style in ('Main','Halt') else TEAL if style=='Nav' else SOFT
@@ -1892,7 +2000,7 @@ class App:
         if page == self.active_page:
             return
         self.active_page = page
-        active = str(self.dash) if page == str(self.advanced_page) else page
+        active = str(self.dash) if page == str(self.advanced_page) or (WINDOWS and page == str(self.advice_page)) else page
         for key, button in self.nav.items():
             style = 'Active.TButton' if active == key else 'Nav.TButton'
             if button.cget('style') != style:
@@ -1903,6 +2011,142 @@ class App:
             self.request_map()
         elif page == str(self.details):
             self.request_plots()
+
+    def explain_metric(self, key, title):
+        value = self.cards[key][0].cget('text')
+        messagebox.showinfo(title, hn_advice.metric_help(key, LANGUAGE),
+                            detail=tr('Aktueller Wert · {}', value), parent=self.root)
+
+    def build_advice(self):
+        page = self.advice_page = ttk.Frame(self.pages, padding=(22,14,22,12))
+        self.pages.add(page, text=tr('Auswertung'))
+        header = ttk.Frame(page)
+        header.pack(fill='x', pady=(0,12))
+        self.icon_button(header, tr('Netzplan'), 'grid', lambda: self.pages.select(self.dash)).pack(side='right')
+        self.advice_caption = ttk.Label(header, font=(UI_FONT,-14,'bold'), foreground=SOFT, anchor='w')
+        self.advice_caption.pack(fill='x', expand=True, side='left', padx=(0,12))
+        footer = ttk.Frame(page)
+        footer.pack(side='bottom', fill='x', pady=(10,0))
+        self.advice_compare = ttk.Button(footer, style='Quiet.TButton', command=self.compare_plan)
+        self.icon_button(footer, tr('Technische Details'), 'pulse', self.show_readings, 'Main').pack(side='right')
+        self.advice_previous = ttk.Button(footer, style='Action.TButton', text=tr('Werte vergleichen'),
+                                          command=self.compare_previous)
+        body = ttk.Frame(page)
+        body.pack(fill='both', expand=True)
+        c = self.advice_canvas = tk.Canvas(body, highlightthickness=0, bg=WASH, width=1, height=1,
+                                           yscrollincrement=18, takefocus=True)
+        scrollbar = ttk.Scrollbar(body, orient='vertical', command=c.yview)
+        scrollbar.pack(side='right', fill='y')
+        c.configure(yscrollcommand=scrollbar.set)
+        c.pack(side='left', fill='both', expand=True)
+        self.advice_content = tk.Frame(c, bg=WASH)
+        window = c.create_window(0,0,anchor='nw',window=self.advice_content)
+        c.bind('<Configure>', lambda e: c.itemconfigure(window, width=e.width))
+        self.advice_content.bind('<Configure>', lambda e: c.configure(scrollregion=c.bbox('all')))
+        for event, units in [('<Prior>',-1),('<Next>',1)]:
+            c.bind(event, lambda e, n=units: c.yview_scroll(n,'pages'))
+        def scroll(event):
+            if self.pages.select() == str(page) and event.delta:
+                c.yview_scroll(-3 if event.delta > 0 else 3, 'units')
+            elif (event.delta and self.pages.select() == str(self.details)
+                  and self.detail_tabs.index('current') == 0):
+                self.card_canvas.yview_scroll(-1 if event.delta > 0 else 1, 'units')
+        self.root.bind('<MouseWheel>', scroll, add='+')
+        self.previous_report = None
+
+    def show_readings(self):
+        self.detail_tabs.select(0)
+        self.pages.select(self.details)
+
+    def compare_previous(self):
+        if self.previous_report and self.current:
+            Comparison(self.root, [self.current, self.previous_report])
+
+    def open_advice(self):
+        r = self.current
+        if not r or self.busy:
+            return
+        advice = hn_advice.explain(r, LANGUAGE)
+        self.previous_report, differences = hn_advice.previous_test(r, self.history.values(), LANGUAGE)
+        wired_hint = hn_advice.wifi_comparison(r, self.history.values(), LANGUAGE)
+        self.advice_caption.configure(text='  ·  '.join((tr(MODES.get(r.get('mode'),'Messung')),
+            r['label'], adapter_display(r['adapter']), r['time'][:16].replace('T','  '))))
+        self.advice_compare.pack_forget()
+        self.advice_previous.pack_forget()
+        kind = r['adapter'].get('type')
+        if r.get('valid') and kind in ('WLAN','LAN'):
+            self.advice_compare.configure(text=tr('Mit LAN vergleichen') if kind=='WLAN' else tr('Mit WLAN vergleichen'))
+            self.advice_compare.pack(side='left')
+        if self.previous_report:
+            self.advice_previous.pack(side='left', padx=8)
+        parent = self.advice_content
+        for widget in parent.winfo_children():
+            widget.destroy()
+
+        def label(frame, text, size, color, bold=False):
+            item = tk.Label(frame, text=text, anchor='w', justify='left', bg=frame.cget('bg'), fg=color,
+                            font=(UI_FONT,-size,'bold' if bold else 'normal'), wraplength=480, padx=0, pady=0)
+            item.pack(fill='x')
+            def resize(event):
+                width = max(100, event.width-6)
+                if int(item.cget('wraplength')) != width:
+                    item.configure(wraplength=width)
+            item.bind('<Configure>',resize)
+
+        def icon(frame, name, color, size):
+            key = ('advice',name,color,size)
+            if key not in self.art:
+                self.art[key] = glyph(self.root,name,color,size)
+            tk.Label(frame, image=self.art[key], bg=frame.cget('bg')).pack(side='left',anchor='n',padx=(0,14))
+
+        accent = TEAL if advice.tone=='ok' else AMBER
+        hero = tk.Frame(parent, bg=accent)
+        hero.pack(fill='x', pady=(0,12))
+        panel = tk.Frame(hero, bg=MINT if advice.tone=='ok' else PEACH, padx=18, pady=15)
+        panel.pack(fill='x', padx=(4,0))
+        icon(panel, 'check' if advice.tone=='ok' else 'alert', accent, 25)
+        intro = tk.Frame(panel, bg=panel.cget('bg'))
+        intro.pack(fill='x',expand=True)
+        label(intro, advice.headline, 21, INK, True)
+        tk.Frame(intro, height=5, bg=intro.cget('bg')).pack()
+        label(intro, advice.action, 15, INK)
+        if not self.current_path and self.status.get().startswith(tr('Speichern fehlgeschlagen: ')):
+            label(intro, self.status.get(), 14, AMBER, True)
+        findings = tk.Frame(parent, bg=PAPER, highlightbackground=EDGE, highlightthickness=1)
+        findings.pack(fill='x')
+        rows = list(advice.findings)
+        if wired_hint and not any(row.icon == 'wifi' for row in rows):
+            rows.insert(1, wired_hint)
+        for index, finding in enumerate(rows):
+            if index:
+                tk.Frame(findings,bg=EDGE,height=1).pack(fill='x',padx=18)
+            row = tk.Frame(findings, bg=PAPER, padx=18, pady=12)
+            row.pack(fill='x')
+            fg, bg = {'ok':(TEAL,MINT),'warn':(AMBER,PEACH),'neutral':(SOFT,WASH)}[finding.tone]
+            icon(row, finding.icon, fg, 21)
+            certainty = {'confirmed':tr('Bestätigt'), 'likely':tr('Wahrscheinlich'), 'unclear':tr('Unklar')}
+            tk.Label(row, text=certainty[finding.certainty], bg=bg, fg=fg, font=(UI_FONT,-13,'bold'),
+                     padx=10, pady=4).pack(side='right',anchor='n',padx=(14,0))
+            section = tk.Frame(row, bg=PAPER)
+            section.pack(fill='x',expand=True)
+            label(section, finding.title, 16, INK, True)
+            label(section, finding.detail, 14, SOFT)
+        if r.get('valid'):
+            history = tk.Frame(parent, bg=PAPER, highlightbackground=EDGE, highlightthickness=1, padx=18, pady=12)
+            history.pack(fill='x',pady=(12,0))
+            icon(history, 'clock', TEAL, 21)
+            text = tk.Frame(history,bg=PAPER)
+            text.pack(fill='x',expand=True)
+            if self.previous_report:
+                stamp = self.previous_report['time'][:16].replace('T','  ')
+                label(text,tr('Vergleich mit {} · damals → jetzt',stamp),15,INK,True)
+                label(text,'     ·     '.join(differences),14,SOFT)
+            else:
+                label(text,tr('Noch kein passender Vergleich'),15,INK,True)
+                label(text,tr('Wiederhole denselben Test mit gleichem Messort und Adapter. Die Werte werden hier automatisch verglichen.'),14,SOFT)
+        self.pages.select(self.advice_page)
+        self.advice_canvas.yview_moveto(0)
+        self.advice_canvas.focus_set()
 
     def build_settings(self):
         panel = ttk.Frame(self.settings_page, padding=(24,20))
@@ -1967,12 +2211,16 @@ class App:
         self.toolsbtn = ttk.Button(tools, text=tr('Werkzeuge'), style='Action.TButton', command=self.show_tools)
         self.toolsbtn.pack()
 
+    @property
+    def busy(self):
+        return self.running or self.network_action is not None
+
     def language_changed(self, event=None):
         changed = self.language_picker.get() != LANGUAGES[LANGUAGE]
-        self.language_btn.state(['!disabled'] if changed and not self.running else ['disabled'])
+        self.language_btn.state(['!disabled'] if changed and not self.busy else ['disabled'])
 
     def apply_language(self):
-        if self.running or self.tools_dialog:
+        if self.busy or self.tools_dialog:
             return
         index = self.language_picker.current()
         if index < 0:
@@ -1998,7 +2246,7 @@ class App:
         self.target_status.pack(before=self.settings_divider, anchor='e', padx=20, pady=(0,12))
 
     def save_target(self, event=None):
-        if self.running:
+        if self.busy:
             return
         try:
             speed = download_target(self.target.get())
@@ -2168,12 +2416,14 @@ class App:
         self.pages.focus_set()
 
     def open_advanced(self):
-        if self.running or self.historical:
+        if self.busy or self.historical:
             return
         self.pages.select(self.advanced_page)
         self.tree.focus_set()
 
     def plan_launch(self):
+        if self.busy:
+            return
         if self.historical:
             self.clear_plan()
             self.mode_changed()
@@ -2185,6 +2435,10 @@ class App:
         self.launch()
 
     def clear_plan(self):
+        if WINDOWS:
+            self.explain_button.state(['disabled'])
+            if self.pages.select() == str(self.advice_page):
+                self.pages.select(self.dash)
         self.historical=False
         self.current=None
         self.current_path=None
@@ -2199,7 +2453,7 @@ class App:
             self.set_value(k,dict(value='—',status='OFFEN',note=tr('Noch nicht gemessen')))
 
     def choose_adapter(self,kind):
-        if self.running:
+        if self.busy:
             return
         choices=[a for a in self.items.values() if a['type']==kind]
         if len(choices)!=1:
@@ -2256,7 +2510,7 @@ class App:
             self.view_place.set(r['label'])
         if str(self.place.cget('textvariable')) != str(place_var):
             self.place.configure(textvariable=place_var)
-        locked = self.historical or self.running
+        locked = self.historical or self.busy
 
         def set_disabled(widget, disabled):
             if widget.instate(['disabled']) != disabled:
@@ -2278,12 +2532,13 @@ class App:
             if button.cget('style') != style:
                 button.configure(style=style)
             set_disabled(button, locked or name not in kinds)
-        if self.running:
+        if self.busy:
             if self.go.winfo_manager():
                 self.go.pack_forget()
             if not self.halt.winfo_manager():
                 self.halt.pack(side='right', before=self.mode_picker)
-            set_disabled(self.halt, bool(self.cancel_event and self.cancel_event.is_set()))
+            cancel = self.network_cancel or self.cancel_event
+            set_disabled(self.halt, bool(cancel and cancel.is_set()))
         else:
             if self.halt.winfo_manager():
                 self.halt.pack_forget()
@@ -2303,7 +2558,9 @@ class App:
         fritz = (r.get('mode') if r else self.mode.get()) == 'fritz'
         view=plan_state(a,r,self.running)
         no_ip = not WINDOWS and not r and not self.running and not self.items and not shutil.which('ip')
-        if no_ip:
+        if self.network_action:
+            view.update(title=tr('Netzwerkadapter werden geprüft …'), info=self.status.get(), status='idle')
+        elif no_ip:
             view.update(title=tr('Netzwerkanschlüsse einrichten'),
                         info=tr('Installiere das fehlende Werkzeug, damit die App die Anschlüsse findet.'))
         elif not r and not self.running and a.get('ready'):
@@ -2323,11 +2580,11 @@ class App:
         band=height-86
         key=(width,height,tuple(view['nodes']),view['status'],wifi)
         if key != self.background_key:
-            self.map_image = photo(plan_art(*key), self.root)
+            self.map_image = self.cached_art(self.map_art_cache, key, lambda: plan_art(*key))
             self.background_key = key
         metric_key = (width, wifi)
         if metric_key != self.metric_background_key:
-            self.metric_image = photo(metric_art(width, 116, wifi), self.root)
+            self.metric_image = self.cached_art(self.metric_art_cache, metric_key, lambda: metric_art(width, 116, wifi))
             self.metric_background_key = metric_key
         self.map_items.put('background', 'image', 0, 0, anchor='nw', image=self.map_image)
         y=(band-50)//2
@@ -2337,10 +2594,14 @@ class App:
             self.map_items.put(('node', i), 'text', x, y+58, text=name, font=(UI_FONT,-16,'bold'), fill=INK)
             self.map_items.put(('subtitle', i), 'text', x, y+79, text=subtitle, font=(UI_FONT,-13),
                                fill=SOFT, width=int(width*.29), justify='center')
-        if self.running:
+        if self.network_action:
+            title, command = '', None
+        elif self.running:
             title,command=tr('Messwerte ansehen'),lambda:self.pages.select(self.details)
         elif no_ip:
             title,command=tr('Werkzeuge'),self.show_tools
+        elif WINDOWS and r:
+            title,command=tr('Ergebnis erklären'),self.open_advice
         elif fritz and (not r or comparison_number(r, 'tcp_up') is None) and a.get('ready'):
             title,command=tr('Anleitung'),lambda:messagebox.showinfo(tr('FRITZ!Box vorbereiten'), tr(FRITZ_SETUP))
         elif r and r['valid'] and a.get('ready') and a.get('type') in ('LAN','WLAN'):
@@ -2404,9 +2665,9 @@ class App:
                                   text=fitted(desc, (UI_FONT,-13), width//3-48), fill=color,
                                   font=(UI_FONT,-13))
         line=self.status.get()
-        if r and not line.startswith(tr('Speichern fehlgeschlagen')):
+        if not self.network_action and r and not line.startswith(tr('Speichern fehlgeschlagen')):
             line=f"{r['label']}  ·  {r['time'][:16].replace('T','  ')}  ·  {tr(MODES.get(r.get('mode'),'Messung'))}"
-        elif not r and not self.running and a.get('ready') and self.start.instate(['!disabled']):
+        elif not self.busy and not r and a.get('ready') and self.start.instate(['!disabled']):
             seconds = ping_seconds(self.count.get())
             if mode == 'download' or (mode == 'quick' and self.quick_download.get()):
                 source = tr('Einmalige Serverauswahl') if self.next_servers else tr('Standardserver')
@@ -2417,6 +2678,19 @@ class App:
         text = '  ' + fitted(line, (UI_FONT,-13), width-260)
         if self.info_line.get() != text:
             self.info_line.set(text)
+
+    def cached_art(self, cache, key, factory):
+        if not WINDOWS:
+            return photo(factory(), self.root)
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        image = photo(factory(), self.root)
+        cache[key] = image
+        # Bounded per-window cache; images are never shared across Tcl interpreters.
+        if len(cache) > 4:
+            cache.popitem(last=False)
+        return image
 
     def lock_options(self, locked):
         if locked:
@@ -2479,7 +2753,7 @@ class App:
             self.download_options.pack(side='left')
         elif mode == 'iperf':
             self.peer_options.pack(side='left')
-        if self.running:
+        if self.busy:
             return
         hints = {
             'quick': (tr('Prüft Router, Internet und Downloadgeschwindigkeit.') if self.quick_download.get()
@@ -2510,7 +2784,7 @@ class App:
         self.server_count.set(f'{prefix} · {description(self.next_servers or self.server_defaults)}')
 
     def server_settings(self, defaults=False):
-        if self.running:
+        if self.busy:
             return
         win = tk.Toplevel(self.root)
         win.withdraw()
@@ -2713,7 +2987,7 @@ class App:
             c.create_rectangle(left,y-8,right,y+8,fill='#edf0f4',outline=''); c.create_rectangle(left,y-8,left+(right-left)*v/vmax,y+8,fill=color,outline=''); c.create_text(right+5,y,anchor='w',text=num(v,' Mbit/s'),fill=color)
 
     def show_tools(self, packages=TOOLS, for_test=False):
-        if self.running or self.tools_dialog:
+        if self.busy or self.tools_dialog:
             return False
         if WINDOWS:
             packages = [pkg for pkg in packages if pkg in WINDOWS_TOOLS]
@@ -2747,20 +3021,67 @@ class App:
         if refresh:
             self.selection()
 
+    def begin_adapter_query(self, action, context=None):
+        self.network_action = action
+        self.network_context = context
+        self.network_cancel = threading.Event()
+        self.lock_options(True)
+        self.start.state(['disabled'])
+        self.go.state(['disabled'])
+        self.history_selection()
+        self.status.set(tr('Netzwerkadapter werden erkannt …' if action == 'scan' else
+                           'Verbindung vor der Messung prüfen …'))
+        threading.Thread(target=adapter_snapshot_worker, args=(self.q, self.network_cancel),
+                         daemon=True).start()
+
+    def finish_adapter_query(self, result):
+        action, context, cancel = self.network_action, self.network_context, self.network_cancel
+        self.network_action = self.network_context = self.network_cancel = None
+        if self.closing:
+            self.plan_progress.stop()
+            self.root.destroy()
+            return False
+        self.lock_options(False)
+        self.history_selection()
+        items, error, cancelled = result
+        if cancelled or (cancel and cancel.is_set()):
+            self.mode_changed()
+            self.status.set(tr('Adapterabfrage abgebrochen.'))
+        elif action == 'scan':
+            self.apply_adapter_snapshot(items or [], error)
+        elif action == 'launch':
+            dev, old, mode, quick_download, missing = context
+            self.mode_changed()
+            if error is not None:
+                self.apply_adapter_snapshot([], error)
+                messagebox.showwarning('Adapter', tr('Nicht mehr verbunden. Bitte erneut auswählen.'), parent=self.root)
+            else:
+                self.launch_with_snapshot(items, dev, old, mode, quick_download, missing)
+        return True
+
     def scan(self):
-        if self.running or self.tools_dialog:
+        if self.busy or self.tools_dialog:
             return
         if self.current:
             self.clear_plan()
+        if WINDOWS:
+            self.begin_adapter_query('scan')
+            return
+        try:
+            items = adapters()
+        except RuntimeError as exc:
+            self.apply_adapter_snapshot([], str(exc))
+            return
+        self.apply_adapter_snapshot(items)
+
+    def apply_adapter_snapshot(self, items, error=None):
         previous = self.tree.selection()
         # Auch die eingeklappten Zeilen gehören zum bisherigen Adapterbestand.
         self.tree.delete(*self.items)
         self.items = {}
-        try:
-            items = adapters()
-        except RuntimeError as exc:
-            self.status.set(str(exc))
+        if error is not None:
             self.selection()
+            self.status.set(error)
             return
         for a in items:
             dev = a['dev']
@@ -2788,10 +3109,12 @@ class App:
 
     def selection(self,event=None):
         sel=self.tree.selection()
-        if self.running and self.testdev and sel != (self.testdev,):
-            self.tree.selection_set(self.testdev); return
+        locked_dev = self.testdev if self.running else (
+            self.network_context[0] if self.network_action == 'launch' else None)
+        if locked_dev and sel != (locked_dev,):
+            self.tree.selection_set(locked_dev); return
         a=self.items.get(sel[0]) if sel else None
-        if self.running:
+        if self.busy:
             return
         key = connection_key(a) if a else None
         if key != self.manual_key:
@@ -2840,7 +3163,7 @@ class App:
         self.start.configure(state='normal' if can_test else 'disabled')
 
     def launch(self):
-        if self.running or self.tools_dialog:return
+        if self.busy or self.tools_dialog:return
         sel=self.tree.selection()
         if not sel:return
         dev=sel[0]; old=self.items[dev]
@@ -2850,14 +3173,38 @@ class App:
         missing = missing_tools(needed)
         if missing and not self.show_tools(needed, for_test=True):
             return
-        try: a=next(x for x in adapters() if x['dev']==dev and (x['ready'] or mode == 'quick'))
-        except (RuntimeError,StopIteration): self.scan(); messagebox.showwarning('Adapter',tr('Nicht mehr verbunden. Bitte erneut auswählen.')); return
+        if WINDOWS:
+            self.begin_adapter_query('launch', (dev, old, mode, quick_download, missing))
+            return
+        try:
+            items = adapters()
+        except RuntimeError:
+            self.scan(); messagebox.showwarning('Adapter',tr('Nicht mehr verbunden. Bitte erneut auswählen.')); return
+        self.launch_with_snapshot(items, dev, old, mode, quick_download, missing)
+
+    def launch_with_snapshot(self, items, dev, old, mode, quick_download, missing):
+        a = next((x for x in items if x['dev'] == dev and (x['ready'] or mode == 'quick')), None)
+        if a is None:
+            if WINDOWS:
+                if self.current:
+                    self.clear_plan()
+                self.apply_adapter_snapshot(items)
+            else:
+                self.scan()
+            messagebox.showwarning('Adapter',tr('Nicht mehr verbunden. Bitte erneut auswählen.')); return
         if 'iw' in missing and not old.get('bssid') and not old.get('ssid'):
             # Erst mit iw werden die WLAN-Kennungen sichtbar.
             old=dict(old,ssid=a.get('ssid'),bssid=a.get('bssid'))
             self.items[dev]=old
             self.tree.set(dev,'ssid',a.get('ssid') or '—')
-        if connection_key(a)!=connection_key(old): self.scan(); messagebox.showwarning('Adapter',tr('Verbindung geändert. Bitte erneut auswählen.')); return
+        if connection_key(a)!=connection_key(old):
+            if WINDOWS:
+                if self.current:
+                    self.clear_plan()
+                self.apply_adapter_snapshot(items)
+            else:
+                self.scan()
+            messagebox.showwarning('Adapter',tr('Verbindung geändert. Bitte erneut auswählen.')); return
         if self.manual.get().strip():
             try:
                 a = dict(a, manual_gateway=local_ipv4(a,self.manual.get().strip()))
@@ -2907,6 +3254,8 @@ class App:
         self.lock_options(True)
         self.arrange_cards(mode, a, wants_download)
         self.running = True
+        if WINDOWS:
+            self.explain_button.state(['disabled'])
         self.cancel_event = threading.Event()
         self.testdev = dev
         self.current = None
@@ -2937,6 +3286,10 @@ class App:
         threading.Thread(target=worker,daemon=True).start()
 
     def stop_measurement(self):
+        if self.network_cancel is not None:
+            self.network_cancel.set()
+            self.status.set(tr('Adapterabfrage wird gestoppt …'))
+            return
         if not self.running or self.cancel_event is None: return
         self.cancel_event.set()
         self.status.set(tr('Messung wird gestoppt …'))
@@ -2945,7 +3298,7 @@ class App:
         if self.tools_dialog:
             self.tools_dialog.win.lift()
             return
-        if self.running:
+        if self.busy:
             self.closing=True
             self.stop_measurement()
         else:
@@ -2955,6 +3308,8 @@ class App:
         v,n=self.cards[k]; value=r['value']; v.configure(text=value,fg=COLORS.get(r['status'],COLORS['OFFEN']),font=('TkDefaultFont',13 if len(value)>19 else 20,'bold')); n.configure(text=r.get('note',''))
 
     def show(self,r,path=None):
+        if WINDOWS:
+            self.explain_button.state(['!disabled'])
         self.request_map()
         self.arrange_cards(r.get('mode','legacy'), r['adapter'], r.get('download_requested',False))
         r=enrich_report(r); self.current=r; self.current_path=path; a=r['adapter']; self.result_title.set(f"{tr(MODES.get(r.get('mode'),'Messung'))} · {r['label']} · {adapter_display(a)} · {adapter_name(a['type'])} · {a['source'] or tr('ohne IPv4')} · {r['time'][:19]}"+(tr(' · UNGÜLTIG') if not r['valid'] else ''))
@@ -2973,7 +3328,10 @@ class App:
                 kind,x=self.q.get_nowait()
                 stopping=self.cancel_event is not None and self.cancel_event.is_set()
                 if kind in ('status','value','servers') and stopping: continue
-                if kind=='status': self.status.set(x)
+                if kind=='adapter_snapshot':
+                    if not self.finish_adapter_query(x):
+                        return
+                elif kind=='status': self.status.set(x)
                 elif kind=='value': self.set_value(*x)
                 elif kind=='servers': self.show_servers(x)
                 elif kind in ('done','error','cancelled'):
@@ -3002,8 +3360,10 @@ class App:
                         self.update_server_count()
                     self.show(x)
                     try:
-                        STORE.mkdir(parents=True,exist_ok=True); p=STORE/(dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f')+'-v2.json'); p.write_text(json.dumps(x,ensure_ascii=False,indent=2)); self.current_path=str(p); self.status.set(tr('Gespeichert · ')+tr(MODES.get(x.get('mode'),'Messung'))+' · '+x['time'][:19]); self.load_history()
+                        STORE.mkdir(parents=True,exist_ok=True); p=STORE/(dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f')+'-v2.json'); p.write_text(json.dumps(x,ensure_ascii=False,indent=2),encoding='utf-8'); self.current_path=str(p); self.status.set(tr('Gespeichert · ')+tr(MODES.get(x.get('mode'),'Messung'))+' · '+x['time'][:19]); self.load_history()
                     except OSError as e:self.status.set(tr('Speichern fehlgeschlagen: ')+str(e))
+                    if WINDOWS and self.pages.select() == str(self.dash):
+                        self.open_advice()
         except queue.Empty:pass
         self.root.after(100,self.poll)
 
@@ -3036,7 +3396,7 @@ class App:
         self.hist.delete(*self.hist.get_children()); self.history={}
         for p in sorted(STORE.glob('*-v2.json'),reverse=True):
             try:
-                r=json.loads(p.read_text()); a=r['adapter']; vals=r['values']; key=str(p)
+                r=read_measurement(p); a=r['adapter']; vals=r['values']; key=str(p)
                 if r.get('version')!=2 or not isinstance(vals,dict): continue
                 enrich_report(r)
                 self.hist.insert('','end',iid=key,values=(r['label']+(tr(' [ungültig]') if not r['valid'] else '')+(tr(' [Altwert]') if r.get('app_version') not in MULTI_SERVER_VERSIONS else ''),adapter_display(a),tr(MODES.get(r.get('mode'),'Frühere Version')),*(vals.get(k,{}).get('value','—') for k in ('tcp_up','local_loss','local_loss6','internet_loss','internet_loss2','internet_loss6','latency','latency6','internet_latency','internet_latency2','link','signal','download')),r['time'][:19]))
@@ -3047,10 +3407,10 @@ class App:
     def history_selection(self,event=None):
         n=len(self.hist.selection())
         self.history_status.set(tr('{} von {} ausgewählt · Strg + Klick: einzeln · Umschalt + Klick: Bereich · Messort doppelklicken / F2: ändern · Entf: löschen', n, len(self.history)))
-        self.openbtn.configure(state='normal' if n==1 and not self.running else 'disabled')
-        self.renamebtn.configure(state='normal' if n==1 and not self.running else 'disabled')
+        self.openbtn.configure(state='normal' if n==1 and not self.busy else 'disabled')
+        self.renamebtn.configure(state='normal' if n==1 and not self.busy else 'disabled')
         self.comparebtn.configure(state='normal' if n>=2 else 'disabled')
-        self.deletebtn.configure(state='normal' if n and not self.running else 'disabled')
+        self.deletebtn.configure(state='normal' if n and not self.busy else 'disabled')
 
     def history_double_click(self,event):
         if self.hist.identify_region(event.x,event.y) != 'cell': return 'break'
@@ -3134,7 +3494,7 @@ class App:
         return result
 
     def rename_history(self,event=None):
-        if self.running: return 'break'
+        if self.busy: return 'break'
         selected=self.hist.selection()
         if len(selected)!=1 or selected[0] not in self.history: return 'break'
         key=selected[0]; old=self.history[key]['label']
@@ -3155,13 +3515,16 @@ class App:
     def open_history(self,event=None):
         sel=self.hist.selection()
         if event is not None and not self.hist.identify_row(event.y): return
-        if not self.running and len(sel)==1 and sel[0] in self.history:
+        if not self.busy and len(sel)==1 and sel[0] in self.history:
             self.historical=True
             self.show(self.history[sel[0]],sel[0])
-            self.nb.select(self.dash)
+            if WINDOWS:
+                self.open_advice()
+            else:
+                self.nb.select(self.dash)
 
     def delete_history(self,event=None):
-        if self.running: return
+        if self.busy: return
         keys=[k for k in self.hist.selection() if k in self.history]
         if not keys: return
         if not messagebox.askyesno(tr('Messungen löschen'),tr('{} ausgewählte Messung(en) dauerhaft löschen?\n\nDie zugehörigen JSON-Dateien werden entfernt. Andere Messungen und exportierte Kopien bleiben unverändert.', len(keys)),icon='warning',parent=self.root):return
@@ -3173,6 +3536,8 @@ class App:
                 p.unlink(missing_ok=True); deleted.append(k)
             except OSError as e: errors.append(f'{p.name}: {e}')
         if self.current_path in deleted:
+            if WINDOWS:
+                self.explain_button.state(['disabled'])
             self.historical=False
             self.current=None; self.current_path=None; self.result_title.set(tr('Keine Messung geöffnet')); self.summary.set('')
             for k in self.cards: self.set_value(k,{'value':'—','status':'OFFEN','note':tr('Nicht gemessen')})
@@ -3189,7 +3554,7 @@ class App:
         if not self.current:messagebox.showinfo('Export',tr('Keine Messung vorhanden.'));return
         p=filedialog.asksaveasfilename(defaultextension='.json',filetypes=[('JSON','*.json')])
         if p:
-            try:Path(p).write_text(json.dumps(self.current,ensure_ascii=False,indent=2))
+            try:Path(p).write_text(json.dumps(self.current,ensure_ascii=False,indent=2),encoding='utf-8')
             except OSError as e:messagebox.showerror('Export',str(e))
 
 
@@ -3316,6 +3681,22 @@ class Comparison:
 
 # German source messages are stable keys. Keep placeholders in the same order.
 ENGLISH = {
+    'ⓘ erklärt den jeweiligen Messwert.': 'Select ⓘ to explain a reading.',
+    'Aktueller Wert · {}': 'Current reading · {}',
+    'Ergebnis erklären': 'Explain results',
+    'Auswertung': 'Results',
+    'Netzplan': 'Network map',
+    'Werte vergleichen': 'Compare readings',
+    'Bestätigt': 'Confirmed',
+    'Wahrscheinlich': 'Likely',
+    'Unklar': 'Unclear',
+    'Vergleich mit {} · damals → jetzt': 'Compared with {} · then → now',
+    'Noch kein passender Vergleich': 'No matching earlier test yet',
+    'Wiederhole denselben Test mit gleichem Messort und Adapter. Die Werte werden hier automatisch verglichen.': 'Repeat the same test at the same location with the same adapter. Results will be compared here automatically.',
+    'Fehlende Ping-Antworten · {}': 'Missing ping replies · {}',
+    '{} von {} ohne Antwort nach {} ms': '{} of {} unanswered after {} ms',
+    '{} von {} ohne Echo · Zeitlimit: {} · ICMP-Fehler: {}': '{} of {} without echo · Timeouts: {} · ICMP errors: {}',
+    '{} von {} Pings beantwortet': '{} of {} pings answered',
     'Windows konnte die Netzwerkadapter nicht lesen. {}': 'Windows could not read the network adapters. {}',
     'HTTPS-Messung über den gewählten Adapter fehlgeschlagen.': 'HTTPS test failed over the selected adapter.',
     'Keine auswertbare HTTPS-Antwort (HTTP {}, {} Bytes).': 'No usable HTTPS result (HTTP {}, {} bytes).',
@@ -3747,6 +4128,11 @@ ENGLISH = {
     'Messung: {} · {} · {}': 'Testing {} · {} · {}',
     'Messung läuft': 'Testing',
     'Messung wird gestoppt …': 'Stopping test …',
+    'Netzwerkadapter werden geprüft …': 'Checking network adapters …',
+    'Netzwerkadapter werden erkannt …': 'Detecting network adapters …',
+    'Verbindung vor der Messung prüfen …': 'Checking connection before the test …',
+    'Adapterabfrage wird gestoppt …': 'Stopping adapter query …',
+    'Adapterabfrage abgebrochen.': 'Adapter query cancelled.',
     ' · UNGÜLTIG': ' · INVALID',
     'Rohdaten fehlen oder sind ungültig.': 'Raw data is missing or invalid.',
     'UNGÜLTIGE MESSUNG – Adapterverbindung geändert. ': 'INVALID TEST – Adapter connection changed. ',
@@ -3847,6 +4233,62 @@ def main():
         LANGUAGE = read_language()
 
 
+def benchmark_ui(path):
+    """Measure the visible UI with synthetic data, without reading user settings or the network."""
+    global STORE, CONFIG, LANGUAGE
+    saved = STORE, CONFIG, LANGUAGE
+    samples = dict(history=[], details=[], settings=[], diagnostics=[], adapter=[])
+    with tempfile.TemporaryDirectory(prefix='homenetlens-benchmark-') as directory:
+        STORE = Path(directory) / 'history'
+        CONFIG = STORE.parent / 'config.json'
+        LANGUAGE = 'de'
+        root = None
+        try:
+            started = monotonic()
+            root = tk.Tk()
+            ui = App(root, scan_on_start=False)
+            lan = dict(dev='7', interface_name='Ethernet', type='LAN', ready=True, ssid='', bssid='',
+                       source='192.0.2.2', ips=['192.0.2.2'], network4='192.0.2.0/24',
+                       gateway='192.0.2.1', default4=True, gateway6='', default6=False, ips6=[])
+            wifi = dict(lan, dev='21', interface_name='WLAN', type='WLAN', ssid='Example Wi-Fi',
+                        source='198.51.100.2', ips=['198.51.100.2'], network4='198.51.100.0/24',
+                        gateway='198.51.100.1')
+            ui.apply_adapter_snapshot([lan, wifi])
+            root.geometry('1050x715')
+            root.update()
+            startup_ms = (monotonic() - started) * 1000
+            if not ui.map_canvas.winfo_ismapped():
+                raise RuntimeError('UI benchmark requires a mapped window')
+            for _ in range(10):
+                for name, page in (('history', ui.history_page), ('details', ui.details),
+                                   ('settings', ui.settings_page), ('diagnostics', ui.dash)):
+                    started = monotonic()
+                    ui.nav[str(page)].invoke()
+                    root.update()
+                    if ui.pages.select() != str(page):
+                        raise RuntimeError('Navigation did not select the expected page')
+                    samples[name].append((monotonic() - started) * 1000)
+            for i in range(10):
+                started = monotonic()
+                ui.kinds['WLAN' if i % 2 == 0 else 'LAN'].invoke()
+                root.update()
+                samples['adapter'].append((monotonic() - started) * 1000)
+            report = dict(version=APP_VERSION, platform=sys.platform,
+                          tk_patchlevel=root.tk.call('info', 'patchlevel'),
+                          window=[root.winfo_width(), root.winfo_height()],
+                          startup_ui_ms=round(startup_ms, 2), samples_per_action=10,
+                          measurements={name: dict(median_ms=round(statistics.median(values), 2),
+                                                   max_ms=round(max(values), 2))
+                                        for name, values in samples.items()})
+        finally:
+            if root is not None:
+                for timer in root.tk.splitlist(root.tk.call('after', 'info')):
+                    root.after_cancel(timer)
+                root.destroy()
+            STORE, CONFIG, LANGUAGE = saved
+    Path(path).write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+
+
 def check_package(path):
     """Smoke test the frozen GUI and bundled Windows command-line clients."""
     if MISSING_GRAPHICS:
@@ -3860,7 +4302,7 @@ def check_package(path):
         root.withdraw()
         try:
             LANGUAGE = 'en'
-            window = App(root)
+            window = App(root, scan_on_start=not WINDOWS)
             root.update_idletasks()
             if window.kinds['LAN'].cget('text').strip() != 'Ethernet':
                 raise RuntimeError('Unexpected label in the packaged network map')
@@ -3887,9 +4329,10 @@ def check_package(path):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 3 and sys.argv[1] == '--check-package':
+    if len(sys.argv) == 3 and sys.argv[1] in ('--check-package', '--benchmark-ui'):
         try:
-            check_package(sys.argv[2])
+            action = check_package if sys.argv[1] == '--check-package' else benchmark_ui
+            action(sys.argv[2])
         except Exception as exc:
             Path(sys.argv[2]).write_text(json.dumps({'error':str(exc)}), encoding='utf-8')
             raise SystemExit(1) from exc

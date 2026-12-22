@@ -13,7 +13,7 @@ RUN curl --fail --location --retry 2 -o /opt/appimagetool \
     https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 \
     && chmod +x /opt/appimagetool
 ENV APPIMAGETOOL=/opt/appimagetool APPIMAGE_RUNTIME_FILE=/opt/appimage-runtime
-COPY homenetlens.py hn_windows.py test*.py ./
+COPY homenetlens.py hn_windows.py hn_advice.py test*.py ./
 COPY packaging/ packaging/
 RUN xvfb-run -a python3 -B -m unittest -q
 RUN bash packaging/build-linux.sh

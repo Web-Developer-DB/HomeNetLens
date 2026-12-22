@@ -30,3 +30,32 @@ HomeNetLens bleibt für die nächste Version bei **Python und Tkinter**. Für de
 - Die Oberfläche zeigt beim wiederholten Wechsel zwischen Diagnose, Verlauf, Details und Einstellungen keinen sichtbaren schrittweisen Neuaufbau. Ein erneuter Wechsel auf eine unveränderte Seite löst keinen vollständigen Neuaufbau ihrer Zeichenelemente aus.
 - Unter englischer und deutscher Oberfläche prüfen, dass Auswahl, Verlauf, Diagramme und laufender Messstatus beim Wechsel korrekt bleiben.
 - Die Auswertung nennt getrennt die Zeiten für EXE-Start, Menüwechsel und Messung. CPU-Last und Arbeitsspeicher während des Menüwechsels und im Leerlauf zeigen, ob es einen anhaltenden Ressourcenbedarf gibt.
+
+
+## Umsetzung in Version 3.0.2
+
+Im kontrollierten Windows-Quellcodetest wurden die Versionen 3.0.1 und 3.0.2 zweimal abwechselnd mit jeweils zehn Seitenwechseln beziehungsweise Adapterwechseln pro Aktion gemessen. In beiden Fällen: Tk 8.6.15, Pillow 13.0.0, 1050 x 715 Pixel, gleiche simulierte Adapter und leerer Verlauf. Die folgende Tabelle zeigt die Spanne der beiden Medianwerte (Millisekunden). Es handelt sich nicht um EXE-Kaltstartzeiten.
+
+| Aktion | 3.0.1 | 3.0.2 |
+| --- | ---: | ---: |
+| Diagnose | 168,5–174,0 | 16,5–17,5 |
+| Verlauf | 52,1–53,3 | 20,7–23,1 |
+| Details | 59,7–62,0 | 33,6–35,2 |
+| Einstellungen | 143,9–144,7 | 23,8–24,4 |
+| LAN-/WLAN-Wechsel | 70,4–71,7 | 7,2–7,3 |
+
+## Portable Windows-EXE 3.1.0
+
+Der [Offline-Benchmark](../packaging/README.md#portable-windows-exe) der gebauten EXE verwendet simulierte Daten. Bei 1050 × 715 Pixeln und Tk 8.6.15 ergaben sich aus je zehn Durchläufen die folgenden Zeiten.
+
+| Aktion | Median in ms | Maximum in ms |
+| --- | ---: | ---: |
+| Diagnose | 15,95 | 17,32 |
+| Verlauf | 20,34 | 40,25 |
+| Details | 41,25 | 66,00 |
+| Einstellungen | 23,44 | 37,27 |
+| LAN-/WLAN-Wechsel | 12,75 | 50,92 |
+
+Der Aufbau der Oberfläche im laufenden Prozess dauerte 395,45 ms. Der Kaltstart einschließlich Entpacken der EXE und die Dauer echter Netzabfragen sind separat zu messen. Die Werte hängen vom Rechner und der Skalierung ab. Ein direkter Vergleich der EXE mit den früheren Quellcodetests ist nur eingeschränkt möglich.
+
+Für die Prüfung der nativen Windows-ICMP-API und der iPerf-Clients ist eine Umgebung mit den benötigten Netzwerk- und Prozessrechten erforderlich. Die Archivprüfung kontrolliert die Dateien der eingebetteten Clients. Die Funktion im Netzwerk wird mit den [Pakettests](../packaging/README.md#release-checks) geprüft.

@@ -1,6 +1,6 @@
 # HomeNetLens für Ubuntu und Windows
 
-[English guide](README.md)
+[English guide](README.md) · [Neu in 3.1.0 für Windows](docs/releases/v3.1.0.md#homenetlens-310-für-windows)
 
 Unter **Ubuntu 24.04 oder 26.04 LTS** mache die AppImage ausführbar und öffne sie. Wenn FUSE fehlt, kannst du sie mit `--appimage-extract-and-run` starten. Unter **Windows 11 x64** öffnest du die portable EXE per Doppelklick. Beide Pakete bringen die Python-Laufzeit mit.
 
@@ -13,6 +13,16 @@ Beim ersten Start ist Englisch eingestellt. Wähle **Settings → Language → D
 ![Netzplan mit erfolgreicher LAN-Messung und 50 von 50 Antworten](docs/screenshots/network-map-de.png)
 
 *Alle Abbildungen zeigen simulierte Messungen.*
+
+## Ergebnisse unter Windows verstehen
+
+Ab Version 3.1.0 öffnet die Windows-App nach einem Test im Netzplan die Auswertung. Auch ältere Messungen lassen sich über **Verlauf → Öffnen** auswerten. Unter **Details → Messwerte** erklärt das Symbol **ⓘ** den jeweiligen Wert. Mit **Ergebnis erklären** kehrst du zur Auswertung zurück.
+
+**Bestätigt** bezeichnet eine direkte Beobachtung während des Tests. **Wahrscheinlich** kennzeichnet eine mögliche Erklärung mit passenden Hinweisen. **Unklar** bedeutet, dass die vorhandenen Daten keine eindeutige Einschätzung zulassen. Fehlende Ping-Antworten allein belegen zum Beispiel keine Störung beim Anbieter.
+
+Für den automatischen Vergleich sucht die App lokal nach dem letzten früheren, gültigen Test mit passendem Messort, Adapter, Netzwerk und Testumfang. Antworten werden nur bei gleicher Anzahl von Pings, gleichen Zielen und gleichem Zeitlimit verglichen. Für den Download müssen auch die erfolgreichen Server und die IP-Version übereinstimmen. Fehlen passende Daten, bleiben die Werte im Verlauf einzeln verfügbar.
+
+Die drei festen Internetziele bekommen unter Windows je Ping bis zu zwei Sekunden Zeit. Bei wiederholten Zeitüberschreitungen kann die Messung entsprechend länger dauern. Die Auswertung selbst löst keine weiteren Netzwerkanfragen aus und ändert gespeicherte Messungen nicht.
 
 ## Das Notebook für einen Einsatz vorbereiten
 

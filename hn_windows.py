@@ -252,7 +252,13 @@ def address6(text, index):
                      index if addr.is_link_local else 0)
 
 
-def echo_samples(dev, target, source, count, pause, check_cancel):
+IP_REQ_TIMED_OUT = 11010
+DEFAULT_ECHO_TIMEOUT_MS = 800
+INTERNET_ECHO_TIMEOUT_MS = 2000
+
+
+def echo_samples(dev, target, source, count, pause, check_cancel, *,
+                 timeout_ms=DEFAULT_ECHO_TIMEOUT_MS, events=None):
     """Collect synchronous, source-bound ICMP replies and preserve loss separately from API errors."""
     index = number_index(dev)
     dest = ipaddress.ip_address(target)
@@ -272,20 +278,26 @@ def echo_samples(dev, target, source, count, pause, check_cancel):
     payload, reply = ct.create_string_buffer(b'HomeNetLens'), ct.create_string_buffer(1024)
     samples = []
     # Unreachable, timeout and TTL replies count as loss. Driver/API failures invalidate the test.
-    no_reply = {11002, 11003, 11004, 11005, 11010, 11013, 11014, 11018, 11040, 11041, 11042, 11043, 11045}
+    no_reply = {11002, 11003, 11004, 11005, IP_REQ_TIMED_OUT, 11013, 11014,
+                11040, 11041, 11042, 11043, 11045}
     try:
         for i in range(count):
             check_cancel()
             start = monotonic()
             ct.set_last_error(0)
             replies = send(handle, None, None, None, source_arg, dest_arg, payload, len(payload)-1,
-                           None, reply, len(reply), 800)
+                           None, reply, len(reply), timeout_ms)
             if replies:
                 status, rtt = struct.unpack_from('<II', reply, reply_fields)
             else:
                 status, rtt = ct.get_last_error(), None
+            elapsed_ms = (monotonic() - start) * 1000
+            if events is not None and (status or not replies or rtt > DEFAULT_ECHO_TIMEOUT_MS):
+                events.append(dict(sequence=i+1, status=status, elapsed_ms=round(elapsed_ms, 1),
+                                   result='reply' if replies else 'last_error',
+                                   rtt_ms=rtt if replies and status == 0 else None))
             if (status != 0 and status not in no_reply) or (not replies and not status):
-                raise OSError(status, 'ICMP echo')
+                raise OSError(status, f'ICMP echo #{i+1}')
             samples.append(float(rtt) if replies and status == 0 else None)
             remaining = .2 - (monotonic() - start)
             if i + 1 < count and remaining > 0:

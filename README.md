@@ -1,5 +1,7 @@
 # HomeNetLens
 
+[What's new in 3.1.0 for Windows](docs/releases/v3.1.0.md)
+
 HomeNetLens is a desktop app for troubleshooting home networks on Ubuntu and Windows. Check the connection from your laptop to the router, compare Ethernet with Wi-Fi and see whether the internet is reachable.
 
 **English** is the default. For **Deutsch**, choose **Settings → Language → Deutsch → Apply and restart**. [Zur deutschen Anleitung](README.de.md)
@@ -7,6 +9,14 @@ HomeNetLens is a desktop app for troubleshooting home networks on Ubuntu and Win
 ![HomeNetLens network map showing a successful Ethernet test with 50 of 50 router replies and a download of 19.5 Mbit/s](docs/screenshots/network-map-en.png)
 
 *The screenshots use simulated measurements.*
+
+## Understanding results on Windows
+
+Starting with 3.1.0, a completed test on the network map opens a local results page. Open a previous test in History to review it. In Details, select **ⓘ** next to a reading to learn what it means, or choose **Explain results** to return to the overview.
+
+**Confirmed** identifies direct observations. **Likely** indicates a possible explanation supported by the readings. **Unclear** means the available information is inconclusive. Missing ping replies alone cannot identify a fault at the provider.
+
+The local comparison uses the latest earlier valid test with matching location, adapter, network and test settings. Ping comparisons require matching targets, counts and timeouts. Download comparisons require the same successful servers and IP version. The three fixed internet targets now have a two-second timeout per ping on Windows. Repeated timeouts can increase test duration. Interpreting a report makes no additional network requests and leaves stored tests unchanged.
 
 ## Open HomeNetLens
 
