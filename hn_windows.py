@@ -311,8 +311,9 @@ UNICAST_IF = 31  # Winsock IP_UNICAST_IF and IPV6_UNICAST_IF
 
 
 class BoundHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, host, port, index, sources):
-        super().__init__(host, port, timeout=5, context=ssl.create_default_context())
+    def __init__(self, host, port, index, sources, connect_timeout=8):
+        super().__init__(host, port, timeout=min(5, connect_timeout), context=ssl.create_default_context())
+        self.connect_timeout = connect_timeout
         self.index = index
         self.sources = sources
         self.remote_ip = ''
@@ -326,7 +327,7 @@ class BoundHTTPSConnection(http.client.HTTPSConnection):
         for address in socket.getaddrinfo(self.host, self.port, family, socket.SOCK_STREAM):
             remote = address[4]
             for source in self.sources:
-                remaining = 8 - (monotonic() - start)
+                remaining = self.connect_timeout - (monotonic() - start)
                 if remaining <= 0:
                     raise TimeoutError('HTTPS connect')
                 raw = socket.socket(family, socket.SOCK_STREAM)
@@ -350,10 +351,11 @@ class BoundHTTPSConnection(http.client.HTTPSConnection):
         raise OSError(f'HTTPS connection unavailable: {last_error}')
 
 
-def transfer(dev, sources, url, limit, check_cancel):
+def transfer(dev, sources, url, limit, check_cancel, *, timeout=20):
     """Perform a capped HTTPS transfer over one Windows interface, without redirects or proxies."""
     url = urlsplit(url)
-    connection = BoundHTTPSConnection(url.hostname, url.port or 443, number_index(dev), sources)
+    connection = BoundHTTPSConnection(url.hostname, url.port or 443, number_index(dev), sources,
+                                      connect_timeout=min(8, timeout))
     target = url.path or '/'
     if url.query:
         target += '?' + url.query
@@ -361,7 +363,8 @@ def transfer(dev, sources, url, limit, check_cancel):
     elapsed = 0.0
     partial = False
     acceptable = False
-    deadline = monotonic() + 20
+    interrupted = False
+    deadline = monotonic() + timeout
     # Close a stalled socket even if a server continually drips HTTP header bytes.
     def abort():
         if connection.transport:
@@ -369,7 +372,7 @@ def transfer(dev, sources, url, limit, check_cancel):
                 connection.transport.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-    timer = threading.Timer(20, abort)
+    timer = threading.Timer(timeout, abort)
     timer.daemon = True
     timer.start()
     try:
@@ -389,15 +392,24 @@ def transfer(dev, sources, url, limit, check_cancel):
                         check_cancel()
                         block = response.read1(min(65536, limit - received))
                         if not block:
+                            # EOF before a promised Content-Length is not a successful
+                            # short download. A planned deadline may also close the socket.
+                            interrupted = (response.length not in (None, 0) and monotonic() < deadline)
                             break
                         received += len(block)
-                except (TimeoutError, http.client.IncompleteRead):
+                except http.client.IncompleteRead:
+                    interrupted = True
+                except OSError:
                     partial = True
+                    interrupted = monotonic() < deadline
                 finally:
                     elapsed = monotonic() - start
                 partial = partial or monotonic() >= deadline or (received == limit and response.length != 0)
+                if interrupted:
+                    acceptable = False
     finally:
         timer.cancel()
         connection.close()
     return dict(status=status, bytes=received, elapsed=elapsed, partial=partial, acceptable=acceptable,
+                interrupted=interrupted,
                 remote_ip=connection.remote_ip, https_ms=connection.tls_ms)

@@ -1,6 +1,6 @@
 # HomeNetLens für Ubuntu und Windows
 
-[English guide](README.md) · [Neu in 3.1.0 für Windows](docs/releases/v3.1.0.md#homenetlens-310-für-windows)
+[English guide](README.md) · [Neu in 3.1.1](docs/releases/v3.1.1.md)
 
 Unter **Ubuntu 24.04 oder 26.04 LTS** mache die AppImage ausführbar und öffne sie. Wenn FUSE fehlt, kannst du sie mit `--appimage-extract-and-run` starten. Unter **Windows 11 x64** öffnest du die portable EXE per Doppelklick. Beide Pakete bringen die Python-Laufzeit mit.
 
@@ -23,6 +23,10 @@ Ab Version 3.1.0 öffnet die Windows-App nach einem Test im Netzplan die Auswert
 Für den automatischen Vergleich sucht die App lokal nach dem letzten früheren, gültigen Test mit passendem Messort, Adapter, Netzwerk und Testumfang. Antworten werden nur bei gleicher Anzahl von Pings, gleichen Zielen und gleichem Zeitlimit verglichen. Für den Download müssen auch die erfolgreichen Server und die IP-Version übereinstimmen. Fehlen passende Daten, bleiben die Werte im Verlauf einzeln verfügbar.
 
 Die drei festen Internetziele bekommen unter Windows je Ping bis zu zwei Sekunden Zeit. Bei wiederholten Zeitüberschreitungen kann die Messung entsprechend länger dauern. Die Auswertung selbst löst keine weiteren Netzwerkanfragen aus und ändert gespeicherte Messungen nicht.
+
+## Erreichbarkeit von Referenzservern
+
+Ab 3.1.1 wird vor dem Download eine kleine HTTPS-Anfrage über den ausgewählten Adapter ausgeführt. Nur erreichbare und geeignete Referenzen erhalten einen vollständigen Downloadtest. Fehlgeschlagene Versuche werden separat unter **Details → Referenzserver** angezeigt; nur gültige Messwerte fließen in den Median ein. Für Internet-Ping-Ziele gibt es eine Vorprüfung mit drei Pings. Antwortet ein Ziel dabei nicht, bleibt sein Messwert offen. Der Router wird unabhängig geprüft.
 
 ## Das Notebook für einen Einsatz vorbereiten
 

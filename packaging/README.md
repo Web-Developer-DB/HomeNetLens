@@ -28,7 +28,7 @@ To measure the visible interface on the same Windows PC without reading real set
 
 ```powershell
 $report = Join-Path $env:TEMP 'homenetlens-benchmark.json'
-$exe = (Resolve-Path .\HomeNetLens-3.1.0-windows-x64.exe).Path
+$exe = (Resolve-Path .\HomeNetLens-3.1.1-windows-x64.exe).Path
 $p = Start-Process -FilePath $exe -ArgumentList "--benchmark-ui `"$report`"" -PassThru
 $p.WaitForExit()
 Get-Content -LiteralPath $report
@@ -48,6 +48,9 @@ For the 3.1.0 Windows release, use the [bilingual release notes](../docs/release
 
 | Test | Expected result |
 | --- | --- |
+| Include valid HTTPS references and an unavailable or HTTP-error reference | Preflights finish before the download series. Only valid reference results contribute to the median. Skipped servers stay visible in Details. |
+| Test an HTTPS server that does not answer ICMP and a previously responsive target that stops replying | The HTTPS download can remain valid without an ICMP reading. Missing replies during a started regular ping measurement remain visible. |
+| Disconnect a download server after a successful preflight | An unexpectedly interrupted transfer produces no speed reading. Other reachable references continue to be measured. |
 | Complete a Windows test from the network map, then reopen it from History | Both show the explanation. Open a reading via ⓘ in Details and return with Explain results. |
 | Compare two otherwise identical tests with different ping timeouts | The app skips the mismatched ping comparison. Missing internet replies alone do not identify a router or provider fault. |
 | Cancel Windows adapter discovery with Esc | Navigation remains available and another check can start after cancellation. |

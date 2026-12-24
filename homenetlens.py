@@ -27,8 +27,8 @@ import http.client
 import hn_windows
 import hn_advice
 
-APP_VERSION = '3.1.0'
-MULTI_SERVER_VERSIONS = ('2.2','2.3','2.4','2.5','2.6','2.6.1','2.6.2','3.0','3.0.1','3.0.2',APP_VERSION)
+APP_VERSION = '3.1.1'
+MULTI_SERVER_VERSIONS = ('2.2','2.3','2.4','2.5','2.6','2.6.1','2.6.2','3.0','3.0.1','3.0.2','3.1.0',APP_VERSION)
 WINDOWS = sys.platform == 'win32'
 UI_FONT = 'Segoe UI' if WINDOWS else 'Ubuntu'
 
@@ -48,6 +48,9 @@ SERVERS = [
     ('Artfiles','https://speed.af.de/files/100MB.bin'),
 ]
 LIMIT = 104857600  # 100 MiB je Versuch
+REFERENCE_PROBE_LIMIT = 65536
+REFERENCE_PROBE_TIMEOUT = 5
+PING_PROBE_COUNT = 3
 CONFIG = STORE.parent / 'referenzserver.json'
 
 COLORS = {'OK':'#18764a', 'WARNUNG':'#a05a00', 'KRITISCH':'#b42318', 'INFO':'#2459a6', 'OFFEN':'#667085'}
@@ -507,7 +510,16 @@ def internet_ping_note(p, fallback):
     return tr('{} von {} Pings beantwortet', p['received'], p['sent'])
 
 
-def external_ping_values(pings):
+def ping_preflight_note(preflight, name):
+    status = (preflight or {}).get(name, {}).get('status')
+    if status == 'unanswered':
+        return tr('Vorprüfung ohne Ping-Antwort · nicht gemessen')
+    if status == 'unavailable':
+        return tr('Vorprüfung nicht auswertbar · nicht gemessen')
+    return ''
+
+
+def external_ping_values(pings, preflight=None):
     """RTT end-to-end from the selected adapter, not router-to-server only."""
     result={}
     for suffix,name,target in [('', 'Internet', '1.1.1.1'),('2','Internet 2','8.8.8.8')]:
@@ -518,11 +530,14 @@ def external_ping_values(pings):
             'note':tr('{} / {} ohne Antwort · ICMP kann gedrosselt werden', p.get('sent',0)-p.get('received',0), p.get('sent',0)) if p else tr('Keine auswertbare Ping-Messung · Rohdaten prüfen')}
         row = result['internet_loss'+suffix]
         row['note'] = internet_ping_note(p, row['note'])
+        if not p and (note := ping_preflight_note(preflight, name)):
+            row['note'] = note
+            result['internet_latency'+suffix]['note'] = target + ' · ' + note
     return result
 
 
 def enrich_report(report):
-    for key,row in external_ping_values(report.get('pings',{})).items():
+    for key,row in external_ping_values(report.get('pings',{}), report.get('ping_preflight')).items():
         report['values'].setdefault(key,row)
     return report
 
@@ -531,8 +546,9 @@ def reference_ping(row):
     """Pooled ICMP loss and response-weighted RTT across attempts to the same IP.
     Mixed IPs are not pooled; attempts remain available individually.
     """
-    attempts=[a for a in row.get('attempts',[]) if a.get('ping') is not None]
-    ips = {a.get('remote_ip') for a in row.get('attempts', [])
+    usable = [a for a in row.get('attempts',[]) if 'preflight' not in row or a.get('mbps') is not None]
+    attempts=[a for a in usable if a.get('ping') is not None]
+    ips = {a.get('remote_ip') for a in usable
            if a.get('remote_ip') and (a.get('ping') is not None or a.get('https_ms') is not None)}
     if len(ips)>1: return {'avg':None,'loss':None,'max':None,'https':None,'mixed':True}
     ps=[a['ping'] for a in attempts]
@@ -540,7 +556,7 @@ def reference_ping(row):
     weighted=[(p['avg'],p['received']) for p in ps if p.get('avg') is not None and p.get('received',0)>0]
     n=sum(w for _,w in weighted)
     peaks=[p['max'] for p in ps if p.get('max') is not None]
-    tls=[a['https_ms'] for a in row.get('attempts',[]) if a.get('https_ms') is not None]
+    tls=[a['https_ms'] for a in usable if a.get('https_ms') is not None]
     return {'avg':sum(v*w for v,w in weighted)/n if n else None,'loss':100*(sent-received)/sent if sent else None,
             'max':max(peaks) if peaks else None,'https':statistics.median(tls) if tls else None,'mixed':False}
 
@@ -570,6 +586,82 @@ def curl_base(dev, family=4):
             '--silent','--show-error','--connect-timeout','8','--proto','=https','--globoff']
 
 
+def probe_server(dev, ips, url, src=None):
+    """Check the actual HTTPS file over the selected adapter, with a small range request."""
+    check_cancel()
+    result = {'reachable':False, 'raw':'', 'reason':'unavailable'}
+    try:
+        if WINDOWS:
+            reading = hn_windows.transfer(dev, [src] if src else ips, url, REFERENCE_PROBE_LIMIT,
+                                          check_cancel, timeout=REFERENCE_PROBE_TIMEOUT)
+            result.update(reachable=bool(reading['acceptable'] and reading['bytes'] > 0),
+                          raw=json.dumps(reading))
+            if reading['status'] and reading['status'] not in (200,206):
+                result.update(reason='http',http_status=reading['status'])
+            elif reading['status'] in (200,206):
+                result['reason'] = 'invalid'
+        else:
+            family = ipaddress.ip_address(ips[0]).version
+            fmt = '%{http_code} %{size_download} %{local_ip} %{remote_ip} %{content_type}'
+            rc, out, err = run(curl_base(dev, family)+[
+                '--connect-timeout',str(REFERENCE_PROBE_TIMEOUT), '--max-time',str(REFERENCE_PROBE_TIMEOUT),
+                '--range',f'0-{REFERENCE_PROBE_LIMIT-1}', '--max-filesize',str(REFERENCE_PROBE_LIMIT),
+                '--header','Accept-Encoding: identity','--output','/dev/null','--write-out',fmt,'--',url],
+                REFERENCE_PROBE_TIMEOUT+3)
+            result['raw'] = out+'\n'+err
+            if rc==28:
+                result['reason']='timeout'
+            elif rc==6:
+                result['reason']='dns'
+            status, size, local, remote, *ctype = out.split()
+            content = ' '.join(ctype).lower()
+            if status.isdigit() and int(status)>0 and status not in ('200','206'):
+                result.update(reason='http',http_status=int(status))
+            elif status in ('200','206') and rc!=28:
+                result['reason']='invalid'
+            # Some servers ignore Range. curl can stop at the size limit after valid headers.
+            result['reachable'] = (rc in (0,28,63) and status in ('200','206') and
+                local in ([src] if src else ips) and ipaddress.ip_address(remote).version == family and
+                not any(x in content for x in ('text/','json','xml')) and
+                (float(size) > 0 or rc == 63))
+    except (OSError, ValueError, TypeError, IndexError, http.client.HTTPException) as exc:
+        result['raw'] += '\n'+str(exc)
+        if isinstance(exc, TimeoutError):
+            result['reason']='timeout'
+    if result['reachable']:
+        result['reason']='reachable'
+    check_cancel()
+    return result
+
+
+def reference_preflight_note(probe):
+    reason = probe.get('reason')
+    if reason == 'http':
+        return tr('HTTP {} · übersprungen', probe['http_status'])
+    if reason == 'timeout':
+        return tr('Vorprüfung: Zeitlimit · übersprungen')
+    if reason == 'dns':
+        return tr('Vorprüfung: DNS-Auflösung fehlgeschlagen · übersprungen')
+    if reason == 'invalid':
+        return tr('Keine geeignete HTTPS-Datei · übersprungen')
+    return tr('Vorprüfung fehlgeschlagen · übersprungen')
+
+
+def measure_reference_ping(attempt, dev, src):
+    """HTTPS and ICMP reachability are separate. Preserve the probe outside loss statistics."""
+    remote = attempt['remote_ip']
+    if attempt['mbps'] is None or not remote:
+        return
+    result, raw = ping(dev, remote, PING_PROBE_COUNT, src)
+    attempt['ping_preflight'] = {
+        'status': 'unavailable' if result is None else 'reachable' if result['received'] else 'unanswered',
+        'result': result}
+    attempt['raw'] += '\nPing preflight: '+raw
+    if result and result['received']:
+        attempt['ping'], raw = ping(dev,remote,10,src)
+        attempt['raw'] += '\nPing: '+raw
+
+
 def windows_download(dev, ips, url, src):
     attempt = {'mbps':None, 'ping':None, 'https_ms':None, 'remote_ip':'', 'bytes':0,
                'note':'', 'raw':''}
@@ -588,17 +680,16 @@ def windows_download(dev, ips, url, src):
         if elapsed < 1:
             attempt['note'] += tr(' · sehr kurzer Test')
     else:
-        attempt['note'] = tr('Keine auswertbare HTTPS-Antwort (HTTP {}, {} Bytes).', reading['status'], size)
-    if attempt['remote_ip']:
-        attempt['ping'], raw = ping(dev, attempt['remote_ip'], 10, src)
-        attempt['raw'] += '\nPing: ' + raw
+        attempt['note'] = (tr('Transfer unerwartet abgebrochen · nicht gewertet') if reading.get('interrupted') else
+                           tr('Keine auswertbare HTTPS-Antwort (HTTP {}, {} Bytes).', reading['status'], size))
+    measure_reference_ping(attempt,dev,src)
     return attempt
 
 
 def download(dev,ips,url,src=None):
     if WINDOWS:
         return windows_download(dev, ips, url, src)
-    # HTTPS-Vorabprüfung über denselben Adapter. Kein ungebundener Fallback.
+    # Der GET bleibt an denselben Adapter gebunden. Ping nur zur tatsächlich verwendeten IP.
     a={'mbps':None,'ping':None,'https_ms':None,'remote_ip':'','bytes':0,'note':'','raw':''}
     family = ipaddress.ip_address(ips[0]).version
     base = curl_base(dev, family)
@@ -607,47 +698,30 @@ def download(dev,ips,url,src=None):
         if addr.version != family:
             raise ValueError()
         return str(addr)
-    fmt='%{http_code} %{local_ip} %{remote_ip} %{time_appconnect}'
-    rc,out,err=run(base+['--head','--max-time','10','--output','/dev/null','--write-out',fmt,'--',url],13)
-    a['raw']='HEAD: '+out+'\n'+err
-    pin=[]
-    try:
-        http,local,remote,tls=out.split(); tls=float(tls)
-        remote = remote_address(remote)
-        if rc==0 and local in ([src] if src else ips) and tls>0:
-            a['https_ms']=tls*1000; a['remote_ip']=remote
-            host=urlsplit(url).hostname
-            if host and ':' not in host:
-                address = f'[{remote}]' if family == 6 else remote
-                pin=['--resolve',f'{host}:443:{address}']
-            p,raw=ping(dev,remote,10,src); a['ping']=p; a['raw']+='\nPing: '+raw
-    except (ValueError,TypeError): pass
-    fmt='%{http_code} %{speed_download} %{size_download} %{local_ip} %{remote_ip} %{time_total} %{time_starttransfer} %{content_type}'
-    args=base+pin+['--max-time','20','--max-filesize',str(LIMIT),'--range',f'0-{LIMIT-1}',
+    fmt='%{http_code} %{speed_download} %{size_download} %{local_ip} %{remote_ip} %{time_total} %{time_starttransfer} %{time_appconnect} %{content_type}'
+    args=base+['--max-time','20','--max-filesize',str(LIMIT),'--range',f'0-{LIMIT-1}',
                    '--header','Accept-Encoding: identity','--output','/dev/null','--write-out',fmt,'--',url]
     rc,out,err=run(args,25); a['raw']+='\nGET: '+out+'\n'+err
     try:
-        http,speed,size,local,remote,total,first,*ctype=out.split()
-        speed,size,total,first=map(float,(speed,size,total,first)); a['bytes']=int(size)
+        http,speed,size,local,remote,total,first,tls,*ctype=out.split()
+        speed,size,total,first,tls=map(float,(speed,size,total,first,tls)); a['bytes']=int(size)
         if not all(math.isfinite(x) for x in (speed,size,total,first)): raise ValueError()
         remote = remote_address(remote)
-        if remote!=a['remote_ip']:
-            a['ping']=None; a['https_ms']=None
         a['remote_ip']=remote
         content=' '.join(ctype).lower()
         if (rc in (0,28,63) and http in ('200','206') and local in ([src] if src else ips) and
             0<size<=LIMIT and speed>0 and 'text/' not in content and 'json' not in content and
             'xml' not in content and (size>=1_000_000 or (rc==28 and size>=65536 and total-first>=5))):
             a['mbps']=speed*8/1e6
+            if math.isfinite(tls) and tls>0:
+                a['https_ms']=tls*1000
             a['note']=tr('Volltransfer') if rc==0 else tr('Teiltransfer (Zeit-/Größenlimit)')
             if total-first<1: a['note']+=tr(' · sehr kurzer Test')
         else:
             a['note']=tr('Nicht auswertbar (HTTP {}, curl {}, {} Bytes)', http, rc, int(size))
             if local not in ([src] if src else ips): a['note']+=tr(' · Adapterbindung nicht bestätigt')
     except (ValueError,TypeError,OverflowError): a['note']=tr('Keine auswertbare HTTPS-Antwort (curl {})', rc)
-    if a['remote_ip'] and a['ping'] is None:
-        try: remote_address(a['remote_ip']); a['ping'],raw=ping(dev,a['remote_ip'],10,src); a['raw']+=tr('\nPing nach GET: ')+raw
-        except ValueError: pass
+    measure_reference_ping(a,dev,src)
     return a
 
 
@@ -661,28 +735,54 @@ def summarize_servers(rows):
     best=max(vals) if vals else None
     for r in rows:
         v=r['median']; attempts=r['attempts']
-        if v is None: r['status']='OFFEN'; r['note']=tr('Kein gültiger Download')
+        if 'preflight' in r and not r['preflight']['reachable']:
+            r['status']='OFFEN'; r['note']=reference_preflight_note(r['preflight'])
+        elif 'preflight' in r and not attempts:
+            r['status']='OFFEN'; r['note']=tr('Vorprüfung erfolgreich · Messung steht aus')
+        elif v is None: r['status']='OFFEN'; r['note']=tr('Kein gültiger Download')
         elif best and v<best*.6: r['status']='WARNUNG'; r['note']=tr('Deutlich unter schnellster Referenz')
-        elif len(attempts)>1 and (any(a['mbps'] is None for a in attempts) or r['min']<r['best']*.6):
+        elif len(attempts)>1 and (('preflight' not in r and any(a['mbps'] is None for a in attempts)) or r['min']<r['best']*.6):
             r['status']='WARNUNG'; r['note']=tr('Starke Schwankung / Ausfall zwischen Versuchen')
+        elif 'preflight' in r and any(a['mbps'] is None for a in attempts):
+            r['status']='INFO'; r['note']=tr('Nur gültige Versuche ausgewertet · weiterer Versuch ohne Messwert')
         else: r['status']='INFO'; r['note']=tr('Messwert, keine Sollgeschwindigkeit bekannt')
-    return {'median':statistics.median(vals) if vals else None,'min':min(vals) if vals else None,
+    stats = {'median':statistics.median(vals) if vals else None,'min':min(vals) if vals else None,
             'best':best,'valid':len(vals),'total':len(rows),
             'peak':max((r['best'] for r in rows if r['best'] is not None),default=None)}
+    if any('preflight' in r for r in rows):
+        stats['skipped'] = sum(not r['preflight']['reachable'] for r in rows if 'preflight' in r)
+        stats['failed'] = sum(r['median'] is None and bool(r.get('preflight',{}).get('reachable'))
+                              and bool(r['attempts']) for r in rows)
+    return stats
 
 
 def measure_servers(dev,ips,servers,repeat,auto,notify,src=None):
     rows=[{'name':name,'url':url,'attempts':[]} for name,url in servers]
+    if not rows:
+        return rows,summarize_servers(rows)
+    notify(('status',tr('Referenzserver werden auf Erreichbarkeit geprüft …')))
+    with cf.ThreadPoolExecutor(max_workers=min(4,len(rows))) as pool:
+        futures = [pool.submit(copy_context().run, probe_server, dev, ips, r['url'], src) for r in rows]
+        for r, f in zip(rows, futures):
+            r['preflight'] = f.result()
+    check_cancel()
+    summarize_servers(rows)
+    notify(('servers',json.loads(json.dumps(rows))))
+    eligible = [r for r in rows if r['preflight']['reachable']]
+    def active(r):
+        return not r['attempts'] or r['attempts'][-1]['mbps'] is not None
     def attempt(r):
+        check_cancel()
         notify(('status',tr('Download: {} · Versuch {} …', r['name'], len(r['attempts'])+1)))
         r['attempts'].append(download(dev,ips,r['url'],src))
         summarize_servers(rows); notify(('servers',json.loads(json.dumps(rows))))
         pause(.4)
     for _ in range(repeat):
-        for r in rows: attempt(r)
+        for r in eligible:
+            if active(r): attempt(r)
     stats=summarize_servers(rows)
     if auto:
-        retry=[r for r in rows if r['median'] is None or r['status']=='WARNUNG']
+        retry=[r for r in eligible if active(r) and r['status']=='WARNUNG']
         for r in retry: attempt(r)
     return rows,summarize_servers(rows)
 
@@ -819,9 +919,11 @@ def fritz_throughput(a, peer):
     return speed, tr('Notebook → FRITZ!Box · iPerf2 TCP · {}:{}', peer, FRITZ_PORT), raw
 
 
-def external_summary(pings):
+def external_summary(pings, preflight=None):
     targets = [('1.1.1.1', pings.get('Internet')), ('8.8.8.8', pings.get('Internet 2'))]
-    missing = [ip for ip, p in targets if p is None]
+    skipped = [ip for name, (ip,p) in zip(('Internet','Internet 2'),targets)
+               if p is None and ping_preflight_note(preflight, name)]
+    missing = [ip for ip, p in targets if p is None and ip not in skipped]
     affected = [ip for ip, p in targets if p is not None and p['loss'] > 0]
     notes = []
     if len(affected) == 1:
@@ -830,6 +932,10 @@ def external_summary(pings):
         notes.append(tr('Bei beiden Internetzielen fehlen Antworten. Mit einem Download gegenprüfen.'))
     if missing:
         notes.append(tr('Keine Ping-Messung für ') + ', '.join(missing) + tr('. Route und Rohdaten prüfen.'))
+    if skipped:
+        if any(p is not None for _, p in targets) and not affected:
+            notes.append(tr('Die gemessenen Internetziele antworteten vollständig.'))
+        notes.append(tr('Nicht gemessen nach Vorprüfung: {}.', ', '.join(skipped)))
     return ' '.join(notes) or tr('Beide Internetziele antworteten vollständig.')
 
 
@@ -891,6 +997,9 @@ def download_note(family, stats, target_mbps):
               family, stats['valid'], stats['total'], num(stats['best'], ' Mbit/s'))
     if stats['median'] is not None:
         note = tr('{:.0%} von {:g} Mbit/s · ', stats['median']/target_mbps, target_mbps) + note
+    excluded = stats.get('skipped',0)+stats.get('failed',0)
+    if excluded:
+        note += tr(' · {} ohne Messwert (ausgeschlossen)', excluded)
     return note
 
 
@@ -909,11 +1018,16 @@ def display_values(report):
         if 'duplex' in report and 'link' in rows:
             rows['link']['note'] = duplex_note(report['duplex'])
         pings = report.get('pings', {})
-        for key, row in external_ping_values(pings).items():
+        preflight = report.get('ping_preflight')
+        for key, row in external_ping_values(pings, preflight).items():
             if key in rows:
                 rows[key]['note'] = row['note']
         if WINDOWS and 'internet_loss6' in rows and pings.get('Internet IPv6'):
             rows['internet_loss6']['note'] = internet_ping_note(pings.get('Internet IPv6'), INTERNET6)
+        if 'internet_loss6' in rows and (note := ping_preflight_note(preflight, 'Internet IPv6')):
+            rows['internet_loss6']['note'] = note
+            if 'internet_latency6' in rows:
+                rows['internet_latency6']['note'] = INTERNET6+' · '+note
         for suffix, name, addr, origin in [
                 ('', 'Router', 'router4', report.get('router4_origin', '')),
                 ('6', 'Router IPv6', 'gateway6', 'IPv6')]:
@@ -989,10 +1103,12 @@ def diagnose(report):
         notes.append(tr('IPv6-Router-Ping nicht auswertbar.'))
     if external:
         if has_default4(a):
-            notes.append('IPv4 · ' + external_summary(report['pings']))
+            notes.append('IPv4 · ' + external_summary(report['pings'], report.get('ping_preflight')))
         if internet6(a):
             ext6 = report['pings'].get('Internet IPv6')
             notes.append(tr('Internet IPv6 · {}/{} Antworten.', ext6['received'], ext6['sent']) if ext6
+                         else 'IPv6 · '+ping_preflight_note(report.get('ping_preflight'), 'Internet IPv6')
+                         if ping_preflight_note(report.get('ping_preflight'), 'Internet IPv6')
                          else tr('Kein auswertbarer IPv6-Internet-Ping.'))
         if not report['download_family']:
             notes.append(tr('Ohne nutzbare Standardroute bleiben Internettests aus.'))
@@ -1014,16 +1130,22 @@ def diagnose(report):
         stats = report.get('server_stats', {})
         speed = stats.get('median')
         if speed is None:
-            notes.append(tr('Kein gültiger Download über IPv{}. Route und Server prüfen.', report['download_family']))
+            if stats.get('skipped') and stats['skipped'] == stats.get('total'):
+                notes.append(tr('Keine Downloadreferenz bestand die Vorprüfung. Download nicht bewertet.'))
+            else:
+                notes.append(tr('Kein gültiger Download über IPv{}. Route und Server prüfen.', report['download_family']))
         else:
             target = report['target_mbps']
             notes.append(tr('Download IPv{} · {:.1f} von {:g} Mbit/s ({:.0%}).', report['download_family'], speed, target, speed/target))
             if stats['valid'] < 2:
                 notes.append(tr('Nur eine gültige Referenz. Weitere Server testen.'))
-            if speed < target * .8:
+            if speed < target * .8 and ('skipped' not in stats or stats['valid'] >= 2):
                 notes.append(tr('Unter 80 % des Vergleichswerts. Direkt am Router per LAN wiederholen.'))
             elif values['download']['status'] == 'WARNUNG':
                 notes.append(tr('Einzelne Server prüfen. Die Ergebnisse weichen ab oder fehlen.'))
+            excluded = stats.get('skipped',0)+stats.get('failed',0)
+            if excluded:
+                notes.append(tr('{} Referenzserver ohne gültigen Messwert wurden ausgeschlossen.', excluded))
     if mode == 'fritz':
         row = values['tcp_up']
         notes.append(saved_note(row['note']) if row['status'] == 'OFFEN' else
@@ -1104,10 +1226,25 @@ def measure(a,label,count,peer,servers,repeat,auto,notify, *, mode='local', targ
         if internet6(a):
             targets['Internet IPv6'] = INTERNET6
     if targets:
+        internet_targets = {k:t for k,t in targets.items() if k in INTERNET_PING_TARGETS}
+        if internet_targets:
+            report['ping_preflight'] = {}
+            notify(('status',tr('Internet-Ping-Ziele werden vorab geprüft …')))
+            with cf.ThreadPoolExecutor(max_workers=len(internet_targets)) as ex:
+                futures = {k: ex.submit(copy_context().run, ping, dev, t, PING_PROBE_COUNT, None if ':' in t else src)
+                           for k,t in internet_targets.items()}
+                for k,f in futures.items():
+                    result, raw = f.result()
+                    report['raw']['Ping preflight '+k] = raw
+                    report['ping_preflight'][k] = {
+                        'status': 'unavailable' if result is None else 'reachable' if result['received'] else 'unanswered',
+                        'result': result}
+            check_cancel()
         notify(('status',tr('Paketverlust und Latenz werden gemessen …')))
         with cf.ThreadPoolExecutor(max_workers=len(targets)) as ex:
             futures = {k: ex.submit(copy_context().run, ping, dev, t, count, None if ':' in t else src)
-                       for k, t in targets.items()}
+                       for k, t in targets.items() if k not in internet_targets or
+                       report['ping_preflight'][k]['status'] == 'reachable'}
             for k, f in futures.items():
                 result, raw = f.result()
                 report['raw']['Ping '+k] = raw
@@ -1127,22 +1264,27 @@ def measure(a,label,count,peer,servers,repeat,auto,notify, *, mode='local', targ
         put('latency'+suffix, num(avg,' ms'), status, tr('Maximal {}', num(result['max'],' ms')) if result else '')
         put('jitter'+suffix, num(jitter,' ms'), 'OFFEN' if jitter is None else 'WARNUNG' if jitter>10 else 'OK',
             tr('Mittlere Änderung aufeinanderfolgender Ping-Zeiten'))
-    for key,row in external_ping_values(report['pings']).items():
+    for key,row in external_ping_values(report['pings'], report.get('ping_preflight')).items():
         put(key,**row)
     if 'Internet IPv6' in targets:
         ext = report['pings'].get('Internet IPv6')
-        put('internet_loss6',num(ext['loss'],' %') if ext else '–',loss_status(ext),internet_ping_note(ext, INTERNET6))
+        preflight_note = ping_preflight_note(report.get('ping_preflight'), 'Internet IPv6')
+        put('internet_loss6',num(ext['loss'],' %') if ext else '—',loss_status(ext),
+            internet_ping_note(ext, preflight_note or INTERNET6))
         avg = ext.get('avg') if ext else None
-        put('internet_latency6',num(avg,' ms'),'INFO' if avg is not None else 'OFFEN',INTERNET6)
+        put('internet_latency6',num(avg,' ms'),'INFO' if avg is not None else 'OFFEN',
+            INTERNET6+(' · '+preflight_note if preflight_note else ''))
     if servers:
         download_ips, source = (ips, src) if family == 4 else (a['ips6'], None)
         rows,stats=measure_servers(dev,download_ips,servers,repeat,auto,notify,source)
         report['servers']=rows; report['server_stats']=stats
         for server_idx, r in enumerate(rows, 1):
+            if 'preflight' in r:
+                report['raw'][tr('{}. {} · Vorprüfung', server_idx, r['name'])] = r['preflight']['raw']
             for attempt_idx, t in enumerate(r['attempts'], 1):
                 report['raw'][tr('{}. {} · Versuch {}', server_idx, r['name'], attempt_idx)] = t['raw']
         note = download_note(family, stats, target_mbps)
-        status='OFFEN' if stats['median'] is None else 'WARNUNG' if any(r['status'] in ('WARNUNG','OFFEN') for r in rows) else 'INFO'
+        status='OFFEN' if stats['median'] is None else 'WARNUNG' if any(r['status']=='WARNUNG' for r in rows) else 'INFO'
         put('download',num(stats['median'],' Mbit/s'),status,note)
     else:
         note = tr('Keine Standardroute') if download_requested and not family else tr('Keine Referenzserver gewählt') if download_requested else tr('Nicht gewählt')
@@ -1304,13 +1446,18 @@ def plan_state(a, report=None, running=False):
                    for k in ('signal','link','rx_errors','tx_errors'))
     weak = hardware and wifi
     dl = values.get('download',{})
-    speed = (report or {}).get('server_stats',{}).get('median')
+    stats = (report or {}).get('server_stats',{})
+    speed = stats.get('median')
+    preflight = (report or {}).get('ping_preflight',{})
+    skipped_pings = sum(p['status'] != 'reachable' for p in preflight.values())
+    excluded_servers = stats.get('skipped',0)+stats.get('failed',0)
     mode = report.get('mode') if report else None
     fritz = values.get('tcp_up', {}) if mode == 'fritz' else {}
     sent_to_box = mode == 'fritz' and fritz.get('status') == 'INFO'
     requested_download = bool(report and report.get('download_requested', mode == 'download'))
     has_internet_route = has_default4(a) or internet6(a)
-    slow = speed is not None and speed < .8 * report.get('target_mbps',20)
+    slow = (speed is not None and speed < .8 * report.get('target_mbps',20) and
+            ('skipped' not in stats or stats.get('valid',0)>=2))
     contact = bool(external_answers or speed is not None)
     tested = bool(report and (external or speed is not None or
                   (a.get('ready') and has_internet_route and mode in INTERNET_MODES)))
@@ -1341,9 +1488,11 @@ def plan_state(a, report=None, running=False):
         elif routes:
             states[1] = 'warn' if local_issue or lag or not router_answers else 'ok'
         if tested or mode in INTERNET_MODES:
-            states[2] = ('warn' if slow or any(probe['loss'] for probe in external_answers) or
+            states[2] = ('warn' if slow or any(probe['loss'] for probe in (external if preflight else external_answers)) or
                          dl.get('status') == 'WARNUNG' or not contact or
                          (requested_download and speed is None) else 'ok')
+            if not external and skipped_pings and speed is None:
+                states[2] = 'idle'
         status = 'warn' if 'warn' in states else 'ok' if router_answers or sent_to_box else 'idle'
         if mode == 'fritz' and not sent_to_box:
             headline, status = tr('Geschwindigkeit noch offen'), 'warn'
@@ -1383,6 +1532,9 @@ def plan_state(a, report=None, running=False):
         elif requested_download and speed is None and contact:
             headline = tr('Internet erreichbar · Downloadmessung offen')
             info = tr('Wähle unter „Erweiterte Testoptionen“ einen anderen Server und wiederhole den Test.')
+        elif skipped_pings and not external and not contact:
+            headline = tr('Router erreichbar · Internettest offen')
+            info = tr('Keine Internetreferenz lieferte eine Antwort bei der Vorprüfung. Mit einer Webseite gegenprüfen.')
         elif tested and states[2] != 'ok':
             headline = tr('Internettest auffällig') if contact else tr('Keine Antwort aus dem Internet')
             info = (tr('Wiederhole den Test. Unter Details stehen die einzelnen Ergebnisse.') if contact
@@ -1396,6 +1548,8 @@ def plan_state(a, report=None, running=False):
             headline = tr('Router und Internet erreichbar') if contact else tr('Router erreichbar')
             info = (tr('Eine Routerprüfung war erfolgreich. Weitere Ergebnisse findest du unter Details.')
                     if mixed_router_result else tr('Der Router hat bei der Prüfung zuverlässig geantwortet.'))
+            if skipped_pings or excluded_servers:
+                info += ' '+tr('Nicht verfügbare Referenzen wurden getrennt ausgewiesen.')
     if invalid or running:
         router_sample, router_answers, tested = None, [], False
     if not tested:
@@ -2945,11 +3099,17 @@ class App:
         self.server_rows=rows; self.server_tree.delete(*self.server_tree.get_children())
         stats=summarize_servers(rows)
         self.server_summary.set(tr('Ältere Messung: nur Hetzner-Gesamtwert vorhanden.') if legacy else tr('Keine Servermessung') if not rows else tr('Gültig: {}/{} · Median: {} · Min.: {} · Beste Referenz: {} · Einzelspitze: {}', stats['valid'], stats['total'], num(stats['median'],' Mbit/s'), num(stats['min'],' Mbit/s'), num(stats['best'],' Mbit/s'), num(stats['peak'],' Mbit/s')))
+        if stats.get('skipped',0) or stats.get('failed',0):
+            self.server_summary.set(self.server_summary.get()+' · '+tr('{} übersprungen · {} ohne gültigen Download',stats.get('skipped',0),stats.get('failed',0)))
         for r in rows:
             p=reference_ping(r)
             self.server_tree.insert('','end',values=(r['name'],tr('Gesamt'),num(p['avg'],' ms'),num(p['loss'],' %'),num(p['https'],' ms'),num(r['median'],' Mbit/s'),'—',r['note']+(tr(' · IP-Wechsel: Ping einzeln prüfen') if p['mixed'] else '')),tags=(r['status'],))
             for i,a in enumerate(r['attempts'],1):
-                p=a.get('ping') or {}; self.server_tree.insert('','end',values=('   ↳ '+a.get('remote_ip',''),i,num(p.get('avg'),' ms'),num(p.get('loss'),' %'),num(a.get('https_ms'),' ms'),num(a['mbps'],' Mbit/s'),num(a['bytes']/1e6,' MB'),saved_note(a['note'])),tags=('OFFEN' if a['mbps'] is None else 'INFO',))
+                p=a.get('ping') or {}
+                note = saved_note(a['note'])
+                if a.get('ping_preflight',{}).get('status') in ('unanswered','unavailable'):
+                    note += tr(' · Ping nach Vorprüfung übersprungen')
+                self.server_tree.insert('','end',values=('   ↳ '+a.get('remote_ip',''),i,num(p.get('avg'),' ms'),num(p.get('loss'),' %'),num(a.get('https_ms'),' ms'),num(a['mbps'],' Mbit/s'),num(a['bytes']/1e6,' MB'),note),tags=('OFFEN' if a['mbps'] is None else 'INFO',))
         self.request_plots()
 
     def request_plots(self, *_):
@@ -3785,6 +3945,29 @@ ENGLISH = {
     'Keine auswertbare HTTPS-Antwort (curl {})': 'No usable HTTPS response (curl {})',
     '\nPing nach GET: ': '\nPing after GET: ',
     'Kein gültiger Download': 'No valid download',
+    'Vorprüfung fehlgeschlagen · übersprungen': 'Preflight failed · skipped',
+    'HTTP {} · übersprungen': 'HTTP {} · skipped',
+    'Vorprüfung: Zeitlimit · übersprungen': 'Preflight: timeout · skipped',
+    'Vorprüfung: DNS-Auflösung fehlgeschlagen · übersprungen': 'Preflight: DNS resolution failed · skipped',
+    'Keine geeignete HTTPS-Datei · übersprungen': 'No suitable HTTPS file · skipped',
+    'Vorprüfung erfolgreich · Messung steht aus': 'Preflight passed · measurement pending',
+    'Transfer unerwartet abgebrochen · nicht gewertet': 'Transfer interrupted unexpectedly · excluded',
+    ' · Ping nach Vorprüfung übersprungen': ' · Ping skipped after preflight',
+    'Nur gültige Versuche ausgewertet · weiterer Versuch ohne Messwert': 'Valid attempts only · another attempt returned no result',
+    'Referenzserver werden auf Erreichbarkeit geprüft …': 'Checking reference server availability …',
+    'Internet-Ping-Ziele werden vorab geprüft …': 'Checking internet ping targets …',
+    'Vorprüfung ohne Ping-Antwort · nicht gemessen': 'No ping reply during preflight · not measured',
+    'Vorprüfung nicht auswertbar · nicht gemessen': 'Preflight inconclusive · not measured',
+    'Die gemessenen Internetziele antworteten vollständig.': 'The measured internet targets replied to every ping.',
+    'Nicht gemessen nach Vorprüfung: {}.': 'Not measured after preflight: {}.',
+    ' · {} ohne Messwert (ausgeschlossen)': ' · {} without a result (excluded)',
+    'Keine Downloadreferenz bestand die Vorprüfung. Download nicht bewertet.': 'No download reference passed the preflight. Download speed not assessed.',
+    '{} Referenzserver ohne gültigen Messwert wurden ausgeschlossen.': '{} reference servers without valid results were excluded.',
+    '{}. {} · Vorprüfung': '{}. {} · Preflight',
+    '{} übersprungen · {} ohne gültigen Download': '{} skipped · {} without a valid download',
+    'Router erreichbar · Internettest offen': 'Router reachable · internet test inconclusive',
+    'Keine Internetreferenz lieferte eine Antwort bei der Vorprüfung. Mit einer Webseite gegenprüfen.': 'No internet reference replied during preflight. Check by opening a website.',
+    'Nicht verfügbare Referenzen wurden getrennt ausgewiesen.': 'Unavailable references are reported separately.',
     'Deutlich unter schnellster Referenz': 'Well below the fastest server',
     'Starke Schwankung / Ausfall zwischen Versuchen': 'Large variation or failures between attempts',
     'Messwert, keine Sollgeschwindigkeit bekannt': 'Measured speed, expected speed unknown',

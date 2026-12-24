@@ -116,6 +116,9 @@ def explain(r, lang='de'):
             t('Der Adapter meldete neue Fehler. Die Ursache ist noch offen.', 'The adapter reported new errors. The cause is unknown.')
             if errors else t('Die Verbindung zum nächsten Gerät ist eingeschränkt.', 'The link to the next device is limited.'), tone='warn')
     affected = []
+    preflight = r.get('ping_preflight') or {}
+    skipped = [k for k in remote if preflight.get(k,{}).get('status') in ('unanswered','unavailable')]
+    expected = len(remote)-len(skipped)
     if remote:
         if requests:
             text = t(f'{answers} von {requests} Pings wurden beantwortet.',
@@ -131,12 +134,20 @@ def explain(r, lang='de'):
                 else:
                     text += t(' Manche Server begrenzen Pings. Ob auch andere Daten verloren gingen, ist unklar.',
                               'Some servers limit pings. It is unclear whether other traffic was affected.')
-            if checked < len(remote):
+            if skipped:
+                text += t(f' {len(skipped)} weitere Ziele wurden nach der Vorprüfung übersprungen.',
+                          f' {len(skipped)} other targets were skipped after preflight.')
+            if checked < expected:
                 text += t(' Weitere Ziele waren nicht auswertbar.', ' Other targets could not be evaluated.')
-            good = answers == requests and checked == len(remote)
-            add('globe', 'Internet', text, 'confirmed' if good else 'unclear', 'ok' if good else 'warn')
+            good = answers == requests and checked == expected
+            add('globe', 'Internet', text, 'confirmed' if good else 'unclear',
+                ('neutral' if skipped else 'ok') if good else 'warn')
         else:
-            add('globe', 'Internet', t('Kein Internet-Ping ließ sich auswerten.', 'No internet ping could be evaluated.'), 'unclear', 'neutral')
+            text = (t('Kein Internetziel antwortete verwertbar in der Vorprüfung. Ein Paketverlust wurde nicht berechnet.',
+                      'No internet target returned a usable preflight reply. Packet loss was not calculated.')
+                    if skipped and not expected else
+                    t('Kein Internet-Ping ließ sich auswerten.', 'No internet ping could be evaluated.'))
+            add('globe', 'Internet', text, 'unclear', 'neutral')
     elif mode in ('quick', 'ping', 'download'):
         add('globe', 'Internet', t('Es gab keine nutzbare Internetroute.', 'No usable internet route was available.'), 'unclear', 'neutral')
     download = r.get('download_requested', mode == 'download')
@@ -144,6 +155,7 @@ def explain(r, lang='de'):
     speed, target = stats.get('median'), r.get('target_mbps')
     slow = _number(speed) and _number(target) and target > 0 and speed < .8 * target
     limited_data = not _number(speed) or (stats.get('valid') or 0) < 2
+    excluded = stats.get('skipped',0)+stats.get('failed',0)
     if download:
         if _number(speed):
             rate = _fmt(speed,lang)
@@ -160,7 +172,11 @@ def explain(r, lang='de'):
                 text += t(' Einzelne Ergebnisse fehlen oder weichen ab.', ' Some results are missing or inconsistent.')
         else:
             text = t('Kein Server lieferte einen verwertbaren Messwert.', 'No server returned a usable result.')
+        if excluded:
+            text += t(f' {excluded} Server ohne gültigen Messwert wurden ausgeschlossen.',
+                      f' {excluded} servers without valid results were excluded.')
         add('pulse', 'Download', text, 'unclear' if limited_data else 'confirmed',
+            'neutral' if limited_data and 'skipped' in stats else
             'warn' if slow or limited_data or values.get('download',{}).get('status') == 'WARNUNG' else 'ok')
     if mode in ('fritz', 'iperf'):
         keys = ['tcp_up'] if mode == 'fritz' else ['tcp_up', 'tcp_down']
@@ -190,6 +206,14 @@ def explain(r, lang='de'):
                       t('Wiederhole „Nur Heimnetz“. Bleiben die Aussetzer, teste einen anderen LAN-Anschluss.',
                         'Repeat the home network test. If the issue persists, try a different Ethernet port.'))
     if mode in ('quick','ping','download') and not requests:
+        if skipped and _number(speed):
+            if limited_data or slow or values.get('download',{}).get('status') == 'WARNUNG':
+                return result(t('Internet erreichbar, weitere Prüfungen offen', 'Internet reachable, further checks needed'),
+                              t('Der Download war möglich. Prüfe die Geschwindigkeit bei Bedarf mit weiteren erreichbaren Servern.',
+                                'The download was possible. Check its speed with more reachable servers if needed.'))
+            return result(t('Internet per Download erreichbar, Pingtest offen', 'Internet reachable by download, ping test inconclusive'),
+                          t('Die Downloadmessung liefert einen gültigen Messwert. Die Ping-Ziele waren nicht prüfbar.',
+                            'The download produced a valid measurement. The ping targets could not be tested.'), 'ok')
         return result(t('Router erreichbar, Internettest offen', 'Router reachable, internet test inconclusive'),
                       t('Öffne eine Webseite und prüfe unter „Details“ die Rohdaten des Internettests.',
                         'Open a website and check the raw internet test results in Details.'))
@@ -197,8 +221,8 @@ def explain(r, lang='de'):
         return result(t('Kein Internetziel antwortete auf Pings', 'No internet target answered pings'),
                       t('Öffne eine Webseite. Lädt sie normal, können Ping-Antworten blockiert sein. Prüfe sonst ein zweites Gerät.',
                         'Open a website. If it loads normally, ping replies may be blocked. Otherwise check a second device.'))
-    if requests and (answers < requests or checked < len(remote)):
-        if checked == len(remote) and checked > 1 and len(affected) == 1:
+    if requests and (answers < requests or checked < expected):
+        if checked == expected and checked > 1 and len(affected) == 1:
             return result(t('Auffälligkeit bei einem Internetziel', 'One internet target had missing replies'),
                           t('Die anderen Ziele haben geantwortet. Wiederhole den Test später, bevor du Einstellungen änderst.',
                             'Other targets answered. Repeat the test later before changing any settings.'))
@@ -206,6 +230,10 @@ def explain(r, lang='de'):
                       t('Wiederhole den Test später. Wenn auch Webseiten stocken, vergleiche mit einem zweiten Gerät am selben Router.',
                         'Repeat later. If websites also load slowly, compare with another device on the same router.'))
     if download and (limited_data or slow or values.get('download',{}).get('status') == 'WARNUNG'):
+        if limited_data and 'skipped' in stats:
+            return result(t('Internet erreichbar, Downloadmessung eingeschränkt', 'Internet reachable, download measurement limited'),
+                          t('Teste bei Bedarf später mit weiteren erreichbaren Referenzservern. Die fehlenden Werte belegen keine Leitungsstörung.',
+                            'Try more reachable reference servers later if needed. Missing results do not establish a connection fault.'))
         return result(t('Download erneut prüfen', 'Check download speed again'),
                       t('Wähle mehrere Referenzserver und pausiere andere Downloads während der Messung.',
                         'Choose several reference servers and pause other downloads during the test.'))
@@ -213,6 +241,10 @@ def explain(r, lang='de'):
         return result(t('Heimnetz unauffällig', 'Home network looks good'),
                       t('Der Internetzugang wurde nicht geprüft. Wähle dafür die Schnelldiagnose.',
                         'Internet access was not tested. Use Quick check to include it.'), 'ok')
+    if skipped or excluded:
+        return result(t('Geprüfte Verbindungen unauffällig', 'Measured connections look good'),
+                      t('Einige Referenzen wurden übersprungen. Die verfügbaren Messwerte zeigen keine Auffälligkeiten.',
+                        'Some references were skipped. The available measurements show no issues.'), 'ok')
     return result(t('Keine Auffälligkeiten im Test', 'No issues detected during this test'),
                   t('Du musst aktuell nichts ändern. Wiederhole den Test, wenn die Störung wieder auftritt.',
                     'No changes are needed right now. Repeat the test when the problem occurs again.'), 'ok')
